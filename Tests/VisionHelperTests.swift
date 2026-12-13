@@ -119,13 +119,16 @@ struct VisionHelperTests {
         // Exercise the actual mailbox-to-worker handoff, not just the helper
         // function's return value: a helper timeout must still finish the page.
         let engine = root.appendingPathComponent("OCR")
-        for folder in ["venv/bin", "models/manga"] {
+        for folder in ["venv/bin"] {
             try files.createDirectory(at: engine.appendingPathComponent(folder), withIntermediateDirectories: true)
         }
         try files.createSymbolicLink(atPath: engine.appendingPathComponent("venv/bin/python").path,
                                      withDestinationPath: "/Library/Developer/CommandLineTools/usr/bin/python3")
-        try Data().write(to: engine.appendingPathComponent("models/manga/pytorch_model.bin"))
-        try Data().write(to: engine.appendingPathComponent("models/comictextdetector.pt"))
+        for name in LocalOCR.componentPaths {
+            let path = engine.appendingPathComponent(name)
+            try files.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: path)
+        }
         let worker = #"""
         import json, sys, time
         from pathlib import Path

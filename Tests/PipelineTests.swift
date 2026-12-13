@@ -63,7 +63,8 @@ struct PipelineTests {
             lock.lock(); mixedPreviews.append(page); lock.unlock(); firstVisible.signal()
         })
         try check(fast.0.dialogues.count == 3 && fast.0.untranslatedCount == 0, "final repairs add remaining backgrounds without losing early text")
-        try check(fast.1.firstResult! < fast.1.ocr, "first visible balloon is timed before all-page repair completion")
+        try check(fast.1.ocr <= fast.1.firstResult! && fast.1.firstResult! < fast.1.ocrCompletion!,
+                  "final repairs cannot overwrite the time when text became available")
         var broken = safe; broken.replacementPNG = Data([1, 2, 3])
         var missing = safe; missing.replacementPNG = nil
         try check(!TranslationPipeline.earlyPatchIsReady(broken) && !TranslationPipeline.earlyPatchIsReady(missing)
@@ -139,6 +140,45 @@ struct PipelineTests {
                   "final text reaches one request in page reading order")
         try check(singleRequest.translation.ocrSkippedCount == 2
                     && singleRequest.translation.untranslatedCount == 0, "OCR omissions remain separate from translation omissions")
+
+        var opening = page([first])
+        opening.pendingRegions = 1
+        let earlySent = DispatchSemaphore(value: 0), restSent = DispatchSemaphore(value: 0)
+        var splitRequests: [[String]] = [], splitPreviews: [PageTranslation] = []
+        let split = try TranslationPipeline.run(runner: CommandRunner(), recognize: { ready in
+            ready(opening)
+            try wait(earlySent, "opening begins before all OCR is complete")
+            try check(lock.withLock { splitPreviews.last?.untranslatedCount == 1 }, "opening cannot claim the whole page")
+            ready(whole)
+            try wait(restSent, "remaining text does not wait for the opening response")
+            return whole
+        }, translate: { input, context, preview in
+            lock.withLock { splitRequests.append(input.blocks.map(\.id)) }
+            if context.pendingRegions != nil {
+                preview(translated(input)); earlySent.signal()
+                try wait(release, "concurrent remaining request")
+                return translated(input)
+            }
+            guard context.blocks.count == 2 else { throw AppError.message("Lost complete page context") }
+            preview(translated(input)); restSent.signal(); release.signal()
+            // The final reply retracts only this batch's preview.
+            return translated(page([]))
+        }, preview: { value, _, _ in lock.withLock { splitPreviews.append(value) } })
+        try check(splitRequests == [["first"], ["second"]] && split.timings.translationBatches == 2,
+                  "opening and rest receive disjoint IDs exactly once")
+        try check(split.translation.dialogues.map(\.location) == ["first"] && split.translation.untranslatedCount == 1
+                  && splitPreviews.last?.dialogues.map(\.location) == ["first"], "batch withdrawal cannot erase a different response")
+        try check(split.timings.firstRequest! <= split.timings.ocr && split.timings.ocr <= split.timings.ocrCompletion!,
+                  "opening, all text, and all patches have separate timing")
+        for invalid in [opening, page([block("first", "違う")]), page([second])] {
+            do {
+                _ = try TranslationPipeline.run(runner: CommandRunner(), recognize: { ready in ready(opening); return invalid },
+                    translate: { input, _, _ in translated(input) }, preview: { _, _, _ in })
+                throw AppError.message("FAIL: accepted changed or unfinished opening")
+            } catch let error as AppError {
+                try check(!error.localizedDescription.hasPrefix("FAIL"), "partial, missing or changed opening cannot complete a page")
+            }
+        }
 
         let startedChange = DispatchSemaphore(value: 0)
         do {

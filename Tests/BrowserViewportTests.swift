@@ -15,11 +15,23 @@ struct BrowserViewportTests {
         }
     }
     struct Value { let url: String? }
-    static func main() throws {
+    @MainActor static func main() async throws {
         var checks = 0
         func check(_ value: @autoclosure () -> Bool, _ label: String) throws {
             guard value() else { throw AppError.message("FAIL: " + label) }
             checks += 1; print("PASS: " + label)
+        }
+        let reader = ReaderCapture()
+        reader.beginReading()
+        try check(reader.isReading, "explicitly starting a session permits capture")
+        reader.endReading()
+        for retained in [nil, CGWindowID(42)] {
+            do {
+                _ = try await reader.capture(retainedWindow: retained)
+                throw AppError.message("FAIL: paused capture succeeded")
+            } catch is CancellationError {
+                try check(!reader.isReading && reader.readingScope == nil, "pause stops capture before window and document lookup")
+            }
         }
         var reads = 0, budget = 10_000
         func accessed() { reads += 1; budget -= 1 }

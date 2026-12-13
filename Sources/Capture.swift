@@ -236,10 +236,14 @@ final class ReaderCapture {
     private(set) var contextKey = ""
     private(set) var windowTitle = ""
     private(set) var readingScope: ReadingScope?
-    private var reading = false
+    private(set) var isReading = false
+    private(set) var detectionScope = UUID().uuidString
 
-    func beginReading() { reading = true; readingScope = nil; revision += 1 }
-    func endReading() { reading = false; readingScope = nil }
+    func beginReading() {
+        isReading = true; readingScope = nil; revision += 1
+        detectionScope = UUID().uuidString
+    }
+    func endReading() { isReading = false; readingScope = nil; revision += 1 }
 
     func refresh() async throws -> [SCWindow] {
         guard let source, source.application?.isTerminated == false else {
@@ -265,6 +269,7 @@ final class ReaderCapture {
 
     func capture(maxDimension: CGFloat = 2600, retainedWindow: CGWindowID? = nil,
                  expectedWindow: CGWindowID? = nil) async throws -> CapturedPage {
+        guard isReading else { throw CancellationError() }
         let revision = revision
         let target = retainedWindow ?? expectedWindow ?? Self.visibleWindowID(processID: source?.processID ?? 0)
         if let scope = readingScope, target != scope.windowID { throw ReadingScopeError.changed }
@@ -288,8 +293,9 @@ final class ReaderCapture {
             guard !web.toolbarEditing else { throw CancellationError() }
             viewport = web.rect
             documentURL = web.documentURL
-            if reading, documentURL == nil { throw AppError.message("等待网页地址…") }
+            if documentURL == nil { throw AppError.message("等待网页地址…") }
         }
+        guard revision == self.revision, isReading, window.windowID == target else { throw CancellationError() }
         if let scope = readingScope, !scope.accepts(windowID: window.windowID, documentURL: documentURL) {
             throw ReadingScopeError.changed
         }
@@ -315,15 +321,17 @@ final class ReaderCapture {
             }
         }
         topInset = 0
-        if reading, readingScope == nil { readingScope = ReadingScope(windowID: window.windowID, documentURL: documentURL) }
+        if readingScope == nil { readingScope = ReadingScope(windowID: window.windowID, documentURL: documentURL) }
         let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], window.windowID) as? [[String: Any]])?.first
         windowTitle = info?[kCGWindowName as String] as? String ?? window.title ?? source?.title ?? "漫画"
         contextKey = (source?.identity ?? "") + "|" + (documentURL.map(ReadingScope.documentKey) ?? windowTitle)
         // Hashing/encoding large screenshots must not occupy AppKit's main thread.
         let content = viewport
-        return try await Task.detached(priority: .userInitiated) {
+        let page = try await Task.detached(priority: .userInitiated) {
             try BrowserContent.crop(full, displaySize: frame.size, viewport: content)
         }.value
+        guard revision == self.revision, isReading else { throw CancellationError() }
+        return page
     }
 
     static func frame(windowID: CGWindowID) -> CGRect? {

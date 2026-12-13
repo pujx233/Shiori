@@ -1,18 +1,18 @@
 import Foundation
 import ImageIO
 
-// Recognition publishes the whole page of text once. Translation can then
-// stream while the worker finishes repairing the backgrounds.
+// A reviewed opening group can overlap recognition of the remaining text.
+// The whole-page snapshot is authoritative, followed only by patch completion.
 enum TranslationPipeline {
     typealias Translate = (OCRPage, OCRPage, @escaping (PageTranslation) -> Void) throws -> PageTranslation
 
-    static func run(runner: CommandRunner, began: Date = Date(), corrections: [Dialogue] = [],
+    static func run(runner: CommandRunner, began: Date = Date(), captureTime: Double = 0, corrections: [Dialogue] = [],
                     renderPatches: Bool = true,
                     recognize: (@escaping (OCRPage) -> Void) throws -> OCRPage,
                     translate: @escaping Translate,
                     preview: @escaping (PageTranslation, PageTimings, OCRReview) -> Void)
         throws -> (translation: PageTranslation, timings: PageTimings, recognition: OCRPage) {
-        let state = PageTranslationJob(began: began, runner: runner, corrections: corrections,
+        let state = PageTranslationJob(began: began, captureTime: captureTime, runner: runner, corrections: corrections,
                                        renderPatches: renderPatches, preview: preview)
         let finished = DispatchGroup()
         func accept(_ page: OCRPage, final: Bool) {
@@ -22,9 +22,9 @@ enum TranslationPipeline {
                 defer { finished.leave() }
                 let result = Result {
                     try runner.checkCancellation()
-                    return try translate(work.request, work.page, state.update)
+                    return try translate(work.request, work.page) { state.update($0, batch: work.batch) }
                 }
-                if state.finish(result) { runner.cancel() }
+                if state.finish(result, batch: work.batch) { runner.cancel() }
             }
         }
         do {
@@ -118,6 +118,7 @@ enum TranslationPipeline {
 private final class PageTranslationJob: @unchecked Sendable {
     private let lock = NSLock()
     private let began: Date
+    private let captureTime: Double
     private let runner: CommandRunner
     private let corrections: [Dialogue]
     private let renderPatches: Bool
@@ -126,22 +127,28 @@ private final class PageTranslationJob: @unchecked Sendable {
     private var geometry: OCRPage?
     private var final = false
     private var readyPatches: Set<String>?
-    private var translated: PageTranslation?
+    private struct Batch {
+        let ids: Set<String>
+        var translation: PageTranslation?
+        var completed = false
+    }
+    private var batches: [Batch] = []
     private var error: Error?
     private var ocrTime = 0.0
+    private var ocrCompletion: Double?
     private var translationBegan: Date?
     private var translationEnded: Date?
     private var firstResult: Double?
     private var lastVisible: [String] = []
     private var hasPublished = false
 
-    init(began: Date, runner: CommandRunner, corrections: [Dialogue], renderPatches: Bool,
+    init(began: Date, captureTime: Double, runner: CommandRunner, corrections: [Dialogue], renderPatches: Bool,
          preview: @escaping (PageTranslation, PageTimings, OCRReview) -> Void) {
-        self.began = began; self.runner = runner; self.corrections = corrections
+        self.began = began; self.captureTime = captureTime; self.runner = runner; self.corrections = corrections
         self.renderPatches = renderPatches; self.preview = preview
     }
 
-    func accept(_ input: OCRPage, final: Bool) -> (request: OCRPage, page: OCRPage)? {
+    func accept(_ input: OCRPage, final: Bool) -> (request: OCRPage, page: OCRPage, batch: Int)? {
         let page = TranslationPipeline.applyingCorrections(input, corrections: corrections)
         let ready = final || !renderPatches ? nil : Set(page.blocks.filter(TranslationPipeline.earlyPatchIsReady).map(\.id))
         return lock.withLock {
@@ -151,34 +158,59 @@ private final class PageTranslationJob: @unchecked Sendable {
                 error = AppError.message("识字结果包含重复气泡，请重新识别。")
                 return nil
             }
-            // Patch completion must never introduce another OCR revision.
-            if let previous, !previous.hasSameText(as: page) {
-                error = AppError.message("识字与叠层内容不一致，请重新识别。")
-                return nil
+            if let pending = page.pendingRegions {
+                guard !final, previous == nil, pending > 0, !page.blocks.isEmpty, page.review == .complete else {
+                    error = AppError.message("识字结果不完整。")
+                    return nil
+                }
+            }
+            if let previous {
+                // An opening must be an unchanged, ordered subset of the final
+                // page. Patch completion must match the whole text exactly.
+                var comparable = page
+                if previous.pendingRegions != nil {
+                    let priorIDs = Set(previous.blocks.map(\.id))
+                    comparable.blocks.removeAll { !priorIDs.contains($0.id) }
+                }
+                guard previous.hasSameText(as: comparable) else {
+                    error = AppError.message("识字与叠层内容不一致，请重新识别。")
+                    return nil
+                }
             }
             geometry = page
             self.final = final
             readyPatches = ready
-            ocrTime = Date().timeIntervalSince(began)
+            let elapsed = Date().timeIntervalSince(began)
+            let newText = previous == nil || previous?.pendingRegions != nil
+            if newText && page.pendingRegions == nil { ocrTime = max(0, elapsed - captureTime) }
+            if final { ocrCompletion = elapsed }
             publish(geometryChanged: true)
-            guard previous == nil else { return nil }
-            let requested = page.blocks.filter { TranslationPipeline.correction(for: $0, in: corrections) == nil }
+            guard newText else { return nil }
+            let sent = batches.first?.ids ?? []
+            let requested = page.blocks.filter { !sent.contains($0.id) && TranslationPipeline.correction(for: $0, in: corrections) == nil }
             guard !requested.isEmpty else { return nil }
-            translationBegan = Date()
-            return (OCRPage(blocks: requested, skippedCount: 0, elapsed: page.elapsed, review: page.review), page)
+            if translationBegan == nil { translationBegan = Date() }
+            translationEnded = nil
+            batches.append(Batch(ids: Set(requested.map(\.id))))
+            return (OCRPage(blocks: requested, skippedCount: 0, elapsed: page.elapsed, review: page.review), page, batches.count-1)
         }
     }
 
     private func timing() -> PageTimings {
         let translationTime = translationBegan.map { (translationEnded ?? Date()).timeIntervalSince($0) } ?? 0
         return PageTimings(ocr: ocrTime, codex: translationTime, firstResult: firstResult,
-                           translationBatches: translationBegan == nil ? 0 : 1,
+                           capture: captureTime, firstRequest: translationBegan?.timeIntervalSince(began),
+                           ocrCompletion: ocrCompletion, translationBatches: batches.count,
                            ocrStages: geometry?.stages, ocrRegions: geometry?.regions)
     }
 
     private func resultPage(_ page: OCRPage, visibleOnly: Bool) -> PageTranslation {
-        let byID = Dictionary((translated?.dialogues ?? []).map { ($0.location, $0) },
-                              uniquingKeysWith: { first, _ in first })
+        var byID: [String: Dialogue] = [:]
+        for batch in batches {
+            for dialogue in batch.translation?.dialogues ?? [] where batch.ids.contains(dialogue.location) {
+                byID[dialogue.location] = dialogue
+            }
+        }
         let dialogues = page.blocks.compactMap { block -> Dialogue? in
             let ready = !visibleOnly || (readyPatches?.contains(block.id) ?? true)
             if let manual = TranslationPipeline.correction(for: block, in: corrections) {
@@ -189,8 +221,9 @@ private final class PageTranslationJob: @unchecked Sendable {
             guard ready, let value = byID[block.id], value.original == block.text else { return nil }
             return Dialogue.recognized(block, text: value.translation)
         }
-        return PageTranslation(summary: translated?.summary ?? "", dialogues: dialogues,
-            notes: translated?.notes ?? "", skippedCount: page.skippedCount + page.blocks.count - dialogues.count,
+        let notes = batches.compactMap { $0.translation?.notes }.filter { !$0.isEmpty }.joined(separator: "\n")
+        return PageTranslation(summary: batches.first?.translation?.summary ?? "", dialogues: dialogues,
+            notes: notes, skippedCount: page.skippedCount + (page.pendingRegions ?? 0) + page.blocks.count - dialogues.count,
             ocrSkippedCount: page.skippedCount)
     }
 
@@ -209,20 +242,22 @@ private final class PageTranslationJob: @unchecked Sendable {
         preview(page, timing(), geometry.review)
     }
 
-    func update(_ translation: PageTranslation) {
+    func update(_ translation: PageTranslation, batch: Int) {
         lock.withLock {
-            guard error == nil, !runner.isCancelled else { return }
-            translated = translation
+            guard error == nil, !runner.isCancelled, !batches[batch].completed else { return }
+            batches[batch].translation = translation
             publish()
         }
     }
 
-    func finish(_ result: Result<PageTranslation, Error>) -> Bool {
+    func finish(_ result: Result<PageTranslation, Error>, batch: Int) -> Bool {
         lock.withLock {
-            translationEnded = Date()
+            batches[batch].completed = true
+            if batches.allSatisfy(\.completed) { translationEnded = Date() }
             switch result {
             case .success(let translation):
-                translated = translation
+                guard error == nil, !runner.isCancelled else { return false }
+                batches[batch].translation = translation
                 publish()
                 return false
             case .failure(let failure):

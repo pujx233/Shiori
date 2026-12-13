@@ -149,12 +149,15 @@ struct TranslationOptions: Codable, Equatable {
     var model: String
     var effort: String
     // Increment when the prompt, OCR grouping or reading-order rules change.
-    var promptVersion = 17
+    var promptVersion = 18
     var context = ""
     var guidance = ""
     var terms: [WorkTerm] = []
     var provider: TranslationProvider = .codex
-    init(model: String, effort: String, promptVersion: Int = 17, context: String = "", provider: TranslationProvider = .codex) {
+    // Delivery speed is a per-request preference. It must never invalidate
+    // a cached translation or propagate via decoded page history.
+    var fast = false
+    init(model: String, effort: String, promptVersion: Int = 18, context: String = "", provider: TranslationProvider = .codex) {
         self.model = model; self.effort = effort; self.promptVersion = promptVersion
         self.context = context; self.provider = provider
     }
@@ -356,7 +359,17 @@ struct PageResult {
     var recognition: OCRPage? = nil
 
     var isReusable: Bool {
-        state == .complete && review == .complete && translation.untranslatedCount == 0
+        state == .complete && review == .complete && recognition?.pendingRegions == nil && translation.untranslatedCount == 0
+    }
+
+    // Only completed provider calls attach recognition. Interrupted live previews
+    // deliberately have none, even if their last delta contained every bubble.
+    func retrySeed(for key: PageKey, matching context: OCRPage) -> PageTranslation? {
+        guard pageDigest == key.digest, options == key.options, options.context == key.options.context,
+              review == .complete, recognition?.hasSameText(as: context) == true,
+              (state == .interrupted && translation.untranslatedCount > 0)
+                || (isReusable && textOnly == true) else { return nil }
+        return translation
     }
 }
 
@@ -385,11 +398,17 @@ struct PageTimings: Codable {
     let ocr: Double
     let codex: Double
     let firstResult: Double?
+    var capture: Double? = nil
+    var firstRequest: Double? = nil
+    var ocrCompletion: Double? = nil
     var translationBatches: Int? = nil
     var ocrStages: OCRStageTimings? = nil
     var ocrRegions: OCRRegionCounts? = nil
     var diagnosticState: [String: Any] {
         var values: [String: Any] = ["ocr": ocr, "codex": codex]
+        if let capture { values["capture"] = capture }
+        if let firstRequest { values["firstRequest"] = firstRequest }
+        if let ocrCompletion { values["ocrCompletion"] = ocrCompletion }
         if let firstResult { values["firstResult"] = firstResult }
         if let translationBatches { values["translationBatches"] = translationBatches }
         if let ocrRegions { values["ocrRegions"] = ocrRegions.diagnosticState }
@@ -574,6 +593,8 @@ final class CommandRunner: @unchecked Sendable {
         let stdin = try FileHandle(forReadingFrom: inputURL)
         defer { try? stdin.close() }
         child.standardInput = stdin
+        let exited = DispatchSemaphore(value: 0)
+        child.terminationHandler = { _ in exited.signal() }
         lock.lock()
         if cancelled { lock.unlock(); throw CancellationError() }
         process = child
@@ -583,7 +604,7 @@ final class CommandRunner: @unchecked Sendable {
         while child.isRunning {
             readEvents()
             if Date() > deadline { timedOut = true; cancel(); break }
-            Thread.sleep(forTimeInterval: 0.1)
+            _ = exited.wait(timeout: .now() + 0.1)
         }
         child.waitUntilExit()
         readEvents()
@@ -599,26 +620,31 @@ final class CodexClient: Sendable {
     let workspace: URL
     let resources: URL
     private let session: CodexSession
+    // A second process is opened lazily only when a dense page opts into
+    // overlapping requests. Each translation still uses an ephemeral thread.
+    private let openingSession: CodexSession
     private let memory = ReadingMemory()
 
-    init(resources: URL, workspace: URL) throws {
+    init(resources: URL, workspace: URL, executableURL: URL? = nil) throws {
         self.resources = resources; self.workspace = workspace
         let choices = [
             "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
             "/Applications/Codex.app/Contents/Resources/codex",
             "/opt/homebrew/bin/codex", "/usr/local/bin/codex"
         ]
-        guard let path = choices.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+        guard let path = executableURL?.path ?? choices.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             throw AppError.configuration("没有找到 Codex CLI。请先安装 Codex 并使用 ChatGPT 账号登录。")
         }
         executable = URL(fileURLWithPath: path)
         session = CodexSession(executable: executable, directory: workspace)
+        openingSession = CodexSession(executable: executable, directory: workspace)
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
     }
 
-    func shutdown() { session.shutdown() }
+    func shutdown() { session.shutdown(); openingSession.shutdown() }
     func prepare() throws { try session.prepare() }
+    func prepareOpening() throws { try openingSession.prepare() }
 
     func verifyLogin(runner: CommandRunner = CommandRunner()) throws {
         let r = try runner.run(executable: executable, arguments: ["--no-daemon", "login", "status"], directory: workspace, timeout: 20)
@@ -642,7 +668,6 @@ final class CodexClient: Sendable {
                    preview: ((PageTranslation) -> Void)? = nil) throws -> (PageTranslation, Double) {
         try runner.checkCancellation()
         let instructions = try String(contentsOf: resources.appendingPathComponent("translator.txt"), encoding: .utf8)
-        let baseSchema = try JSONSerialization.jsonObject(with: Data(contentsOf: resources.appendingPathComponent("translation.schema.json"))) as! [String: Any]
         let began = Date()
         var accepted: [String: Dialogue] = [:], notes = ""
         if let seed {
@@ -655,14 +680,18 @@ final class CodexClient: Sendable {
                 }
             }
         }
-        func page() -> PageTranslation {
-            PageTranslation(summary: "", dialogues: ocr.blocks.compactMap { accepted[$0.id] }, notes: notes,
-                            skippedCount: ocr.skippedCount + ocr.blocks.count - accepted.count, ocrSkippedCount: ocr.skippedCount)
+        func page(overriding preview: [Dialogue] = []) -> PageTranslation {
+            var visible = accepted
+            for item in preview { visible[item.location] = item }
+            return PageTranslation(summary: "", dialogues: ocr.blocks.compactMap { visible[$0.id] }, notes: notes,
+                                   skippedCount: ocr.skippedCount + ocr.blocks.count - visible.count, ocrSkippedCount: ocr.skippedCount)
         }
         let history = memory.context(scope: options.readingScope, excluding: ocr.blocks.map(\.text))
         func request(_ blocks: [OCRBlock], repair: Bool) throws -> TranslationReply {
             struct Input: Encodable { let id: String?; let text: String; let kind: String?; let readingHint: String?; let uncertainFragments: [String]? }
-            let wireIDs = blocks.indices.map { String($0 + 1) }
+            // The transport sorts object keys. Pad to keep reading order across 9/10.
+            let digits = String(blocks.count).count
+            let wireIDs = blocks.indices.map { String(format: "%0*d", digits, $0 + 1) }
             let stableIDs = Dictionary(uniqueKeysWithValues: zip(wireIDs, blocks.map(\.id)))
             func inputBlock(_ block: OCRBlock, id: String? = nil) -> Input {
                 return Input(id: id, text: block.text, kind: block.translationKind,
@@ -678,7 +707,7 @@ final class CodexClient: Sendable {
             }
             let input = String(decoding: try JSONEncoder().encode(zip(blocks, wireIDs).map { block, id in inputBlock(block, id: id) }),
                                as: UTF8.self)
-            var prompt = "逐条翻译为简体中文。一个 ID 对应一个气泡，译文只包含该 ID 的原文含义；不要把相邻气泡合并，也不要把有正文的气泡替换成省略号。\n"
+            var prompt = "逐条翻译为简体中文。按给定 ID 顺序返回，每个 ID 对应一个气泡。\n"
             if !options.guidance.isEmpty { prompt += "本作品的翻译习惯：\n" + options.guidance + "\n" }
             let sourceText = (pageContext ?? ocr).blocks.map(\.text).joined(separator: "\n")
             let matchedTerms = options.terms.filter { sourceText.contains($0.source) }
@@ -694,32 +723,31 @@ final class CodexClient: Sendable {
             }
             if repair { prompt += "请补译或重新拆分以下条目。\n" }
             prompt += input
-            var schema = baseSchema
-            var properties = schema["properties"] as! [String: Any]
-            var array = properties["translations"] as! [String: Any]
-            var item = array["items"] as! [String: Any]
-            var fields = item["properties"] as! [String: Any]
-            fields["id"] = ["type": "string", "enum": wireIDs]
-            item["properties"] = fields; array["items"] = item; properties["translations"] = array; schema["properties"] = properties
+            let schema = TranslationStream.schema(ids: wireIDs)
             let subset = OCRPage(blocks: blocks, skippedCount: 0, elapsed: 0)
-            var lastPreview = ""
-            let reply = try session.translate(prompt: prompt, instructions: instructions, schema: schema,
+            var lastPreview: [String] = []
+            let activeSession = pageContext?.pendingRegions == nil ? session : openingSession
+            let reply = try activeSession.translate(prompt: prompt, instructions: instructions, schema: schema,
                                          options: options, runner: runner) { text in
                 try runner.checkCancellation()
-                guard let wireReply = TranslationStream.reply(text),
+                guard let preview, let wireReply = TranslationStream.reply(text),
                       let partial = try? bindIDs(wireReply).resolve(ocr: subset, allowIncomplete: true) else { return }
-                for dialogue in partial.dialogues { accepted[dialogue.location] = dialogue }
-                let fingerprint = ocr.blocks.compactMap { accepted[$0.id]?.translation }.joined(separator: "\u{0}")
-                if fingerprint != lastPreview { lastPreview = fingerprint; preview?(page()) }
+                // Streamed text is provisional even while repairing an existing
+                // translation. Only the validated final reply can change accepted.
+                let fingerprint = partial.dialogues.flatMap { [$0.location, $0.translation] }
+                if fingerprint != lastPreview {
+                    lastPreview = fingerprint
+                    preview(page(overriding: partial.dialogues))
+                }
             }
             return try bindIDs(reply)
         }
         var wanted = ocr.blocks.filter { accepted[$0.id] == nil }
+        if !accepted.isEmpty { preview?(page()) }
         if !wanted.isEmpty {
             progress(seed == nil ? "等待译文…" : "补译 \(wanted.count) 处…")
             let reply = try request(wanted, repair: seed != nil)
             let resolved = try reply.resolve(ocr: OCRPage(blocks: wanted, skippedCount: 0, elapsed: 0), allowIncomplete: true)
-            for block in wanted { accepted.removeValue(forKey: block.id) }
             for dialogue in resolved.dialogues { accepted[dialogue.location] = dialogue }
             notes = resolved.notes
             // One repair pass, including the preceding bubble when text has migrated between IDs.
@@ -731,6 +759,7 @@ final class CodexClient: Sendable {
             }
             wanted = ocr.blocks.filter { repairIDs.contains($0.id) }
             if !wanted.isEmpty, seed == nil {
+                preview?(page())
                 progress("补译 \(wanted.count) 处…")
                 do {
                     let repair = try request(wanted, repair: true)

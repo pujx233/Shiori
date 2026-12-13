@@ -8,11 +8,6 @@ import base64
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
-os.environ['HF_HUB_OFFLINE'] = '1'
-os.environ['TRANSFORMERS_OFFLINE'] = '1'
-os.environ['TOKENIZERS_PARALLELISM'] = 'false'
-os.environ['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'
-
 
 def write_state(directory, **state):
     write_json(directory, 'state', state)
@@ -88,7 +83,7 @@ def recognize_bubble(ocr, image, directory):
     if cancelled(directory):
         return None
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    # A blank selection must not become an invented Manga OCR sentence.
+    # Never transcribe a blank selection.
     if min(gray.shape) < 4 or float(np.max(gray))-float(np.min(gray)) < 8:
         return None
     text = recognize_text(ocr, image, {'ja'}, max(8, min(gray.shape)*.16))
@@ -97,22 +92,159 @@ def recognize_bubble(ocr, image, directory):
     return text
 
 
-def recognize_crops(ocr, crops):
-    """Run the same Manga OCR decoder over a small batch of equal-size inputs."""
+def plausible_crop_text(text, box, font_size):
+    # A tiny, blurred sign can otherwise become an entire invented sentence.
+    # Require both an implausible character density and too little room at the
+    # detected font size. Do not filter small lettering on length alone.
+    count = sum(c.isalnum() for c in text)
+    area = (box[2]-box[0]) * (box[3]-box[1])
+    return count < 10 or area >= count * min(10, font_size * .55) ** 2
+
+
+def reader_input(image):
+    """Aspect-fit RGB pixels to a grid of at most 324 patches of 14 x 14."""
+    import math
+    import struct
+    import numpy as np
     from PIL import Image
-    import torch
-    from manga_ocr.ocr import post_process
-    images = [Image.fromarray(crop[:, :, ::-1]).convert('L').convert('RGB') for crop in crops]
-    if len(images) == 1:
-        return [ocr(images[0])]
-    with torch.inference_mode():
-        values = ocr.processor(images, return_tensors='pt').pixel_values.to(ocr.model.device)
-        tokens = ocr.model.generate(values, max_length=300).cpu()
-    return [post_process(text) for text in ocr.tokenizer.batch_decode(tokens, skip_special_tokens=True)]
+    w, h = image.size
+    low, high = 0., 4536.
+    for _ in range(60):
+        scale = (low + high) * .5
+        if math.ceil(h * scale / 14) * math.ceil(w * scale / 14) <= 324:
+            low = scale
+        else:
+            high = scale
+    rows, cols = math.ceil(h * low / 14), math.ceil(w * low / 14)
+    size = max(1, round(w * low)), max(1, round(h * low))
+    rgb = np.asarray(image.convert('RGB').resize(size, Image.Resampling.BICUBIC))
+    if size == (cols * 14, rows * 14):
+        canvas = rgb
+    else:
+        canvas = np.empty((rows * 14, cols * 14, 3), np.uint8)
+        edges = np.concatenate((rgb[:, 0], rgb[:, -1], rgb[0], rgb[-1]))
+        canvas[:] = np.median(edges, axis=0)
+        canvas[:size[1], :size[0]] = rgb
+    patches = canvas.reshape(rows, 14, cols, 14, 3).transpose(0, 2, 4, 1, 3)
+    return struct.pack('<HH', rows, cols) + np.ascontiguousarray(patches).tobytes()
+
+
+def crop_ink(gray):
+    # Dense lettering can cover most pixels while the margins still show
+    # the background. Use the margins to choose the text polarity.
+    import numpy as np
+    edges = np.concatenate((gray[0], gray[-1], gray[1:-1, 0], gray[1:-1, -1]))
+    return gray < 175 if np.median(edges) >= 145 else gray > 175
+
+
+def subdivide_text(image):
+    """Split a full decoder window at a clear gap between columns or lines."""
+    import numpy as np
+    gray = np.asarray(image.convert('L'))
+    ink = crop_ink(gray)
+    width, height = image.size
+    # Use the widest whitespace run in the middle half. Prefer right-to-left
+    # columns for vertical text, and top-to-bottom rows for horizontal text.
+    best = None
+    for axis, length in enumerate((width, height)):
+        if length < 12:
+            continue
+        blank = ~ink.any(axis=axis)
+        boundaries = np.flatnonzero(np.diff(np.r_[False, blank, False]))
+        for left, right in boundaries.reshape(-1, 2):
+            cut = int(left + right) // 2
+            if left == 0 or right == length or not length / 4 <= cut <= 3 * length / 4:
+                continue
+            score = (right - left) / length
+            if best is None or score > best[0]:
+                best = (score, axis, cut)
+    if best is None:
+        return []
+    _, axis, cut = best
+    if axis == 0:
+        return [image.crop((cut, 0, width, height)), image.crop((0, 0, cut, height))]
+    return [image.crop((0, 0, width, cut)), image.crop((0, cut, width, height))]
+
+
+class PageReader:
+    """One persistent NAR reader. A broken transport fails the affected job."""
+    def __init__(self, root, helper=None):
+        self.folder = root / 'models/nar-small-81ff4f3'
+        self.helper = helper or Path(__file__).resolve().parents[1] / 'Helpers/ShioriReader'
+        self.process = None
+        self.start()
+
+    def start(self):
+        import subprocess
+        self.process = subprocess.Popen([self.helper, self.folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def close(self):
+        process, self.process = self.process, None
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+            process.stdout.close()
+
+    def batch(self, images):
+        import threading
+        if not 1 <= len(images) <= 16:
+            raise ValueError('无效的识字批次')
+        if self.process is None:
+            self.start()
+        process = self.process
+        payload = bytes([len(images)]) + b''.join(map(reader_input, images))
+        # Cover both pipe directions. The write may block during model loading.
+        timeout = threading.Timer(30, process.kill)
+        timeout.daemon = True
+        timeout.start()
+        try:
+            process.stdin.write(payload)
+            process.stdin.flush()
+            texts = json.loads(process.stdout.readline(65536))
+            if (not isinstance(texts, list) or len(texts) != len(images)
+                    or any(t is not None and not isinstance(t, str) for t in texts)):
+                raise ValueError('无效的识字结果')
+            return texts
+        except (OSError, ValueError) as error:
+            self.close()
+            raise RuntimeError('Core ML 识字失败') from error
+        finally:
+            timeout.cancel()
+
+    def read(self, images):
+        texts = []
+        for start in range(0, len(images), 16):
+            batch = images[start:start + 16]
+            # Avoid padding a nine-crop tail to sixteen.
+            if 8 < len(batch) <= 12:
+                texts.extend(self.batch(batch[:8]))
+                batch = batch[8:]
+            texts.extend(self.batch(batch))
+        for index, text in enumerate(texts):
+            if text is None:
+                # At most one extra pass, always with the same model. An
+                # unresolved overflow must not silently truncate dialogue.
+                parts = subdivide_text(images[index])
+                decoded = self.batch(parts) if parts else []
+                texts[index] = ''.join(decoded) if decoded and all(decoded) else ''
+        return texts
+
+    def __call__(self, image):
+        return self.read([image])[0]
+
+
+def recognize_crops(ocr, crops):
+    from PIL import Image
+    return ocr.read([Image.fromarray(crop[:, :, ::-1]) for crop in crops])
 
 
 def ocr_segments(crop):
-    """Keep long single-line captions readable after the encoder's square resize."""
+    """Keep small characters legible in very long lines."""
     import cv2
     import numpy as np
     height, width = crop.shape[:2]
@@ -122,7 +254,7 @@ def ocr_segments(crop):
         return [crop]
     count = min(12, int(np.ceil(length / (cross * 6))))
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    ink = gray < 175 if np.median(gray) >= 145 else gray > 175
+    ink = crop_ink(gray)
     projection = ink.mean(axis=1 if vertical else 0)
     cuts = [0]
     for index in range(1, count):
@@ -137,11 +269,11 @@ def ocr_segments(crop):
     return [crop[a:b, :] if vertical else crop[:, a:b] for a,b in zip(cuts,cuts[1:])]
 
 
-def recognized_boxes(ocr, image, boxes, languages, font_sizes, directory, batch_size, text_mask=None):
+def recognized_boxes(ocr, image, boxes, languages, font_sizes, directory, batch_size, text_mask=None,
+                     offset=0, total=None):
     import numpy as np
     large_font = max(40, float(np.median(list(font_sizes.values()))) * 2) if font_sizes else 40
-    # Like the width buckets in manga-image-translator, keep short effects out
-    # of batches that must decode long dialogue. Original IDs/order are retained.
+    # Keep stable IDs while processing similarly sized crops together.
     order = sorted(enumerate(boxes), key=lambda item:
         (item[1][1][2]-item[1][1][0])*(item[1][1][3]-item[1][1][1]) / max(8,font_sizes[item[1][0]])**2)
     for first in range(0, len(order), batch_size):
@@ -157,7 +289,7 @@ def recognized_boxes(ocr, image, boxes, languages, font_sizes, directory, batch_
                 if .03 < np.mean(mask) < .9 and np.median(crop) >= 145:
                     crop = crop.copy(); crop[~mask] = 255
             crops.append(crop)
-        write_state(directory, phase='recognizing', completed=first, total=len(boxes))
+        write_state(directory, phase='recognizing', completed=offset+first, total=total or len(boxes))
         segments = [ocr_segments(crop) for crop in crops]
         flattened = [part for parts in segments for part in parts]
         decoded = []
@@ -173,10 +305,10 @@ def recognized_boxes(ocr, image, boxes, languages, font_sizes, directory, batch_
             cursor += len(parts)
         if len(texts) != len(group):
             raise ValueError('识字结果数量不完整')
-        for offset, ((component, box), crop, text) in enumerate(zip(group, crops, texts)):
+        for item, ((component, box), crop, text) in enumerate(zip(group, crops, texts)):
             if cancelled(directory):
                 return
-            index = indices[offset]
+            index = indices[item]
             yield index, component, box, recognize_text(ocr, crop, languages[component], font_sizes[component], text)
 
 
@@ -248,43 +380,13 @@ def separate_caption_lines(candidates):
     return merged
 
 
-def reader_content_bounds(gray):
-    """Recognize a light manga page between two substantial dark reader gutters."""
-    import numpy as np
-    height, width = gray.shape
-    def substantial_runs(indices, minimum):
-        runs = np.split(indices, np.flatnonzero(np.diff(indices) > 1)+1)
-        return np.concatenate([run for run in runs if len(run) >= minimum]) if any(len(run) >= minimum for run in runs) else np.array([], dtype=int)
-    columns = substantial_runs(np.flatnonzero((gray > 180).mean(axis=0) > .12), width*.02)
-    if len(columns) and columns[0] > width*.05 and columns[-1] < width*.95:
-        left, right = int(columns[0]), int(columns[-1])+1
-        if np.mean(gray[:, :left] < 85) < .95 or np.mean(gray[:, right:] < 85) < .95:
-            return None
-        rows = substantial_runs(np.flatnonzero((gray[:, left:right] > 180).mean(axis=1) > .18), height*.02)
-        if len(rows) and rows[-1]-rows[0] >= height*.5:
-            return [left, int(rows[0]), right, int(rows[-1])+1]
-    return None
-
-
-def within_reader_content(box, content):
-    if content is None:
-        return True
-    x1, y1, x2, y2 = box
-    overlap = max(0, min(x2, content[2])-max(x1, content[0])) * max(0, min(y2, content[3])-max(y1, content[1]))
-    return overlap >= .8 * max(1, (x2-x1)*(y2-y1))
-
-
-def recover_candidates(raw_mask, candidates, content):
+def recover_candidates(raw_mask, candidates):
     """Recover lettering present in CTD's segmentation but absent from its boxes."""
     import cv2
     import numpy as np
     from comic_text_detector.utils.textblock import TextBlock
     height, width = raw_mask.shape
     binary = (raw_mask > 140).astype(np.uint8)
-    if content is not None:
-        left, top, right, bottom = content
-        binary[:, :left] = 0; binary[:, right:] = 0
-        binary[:top] = 0; binary[bottom:] = 0
     joined = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     _, _, stats, _ = cv2.connectedComponentsWithStats(joined)
     boxes = []
@@ -959,8 +1061,8 @@ def unique_blocks(blocks):
     return ordered
 
 
-def publish_text(directory, page, patches):
-    """Publish final text once. Drawable patches can arrive after translation starts."""
+def publish_text(directory, page, patches, name='text'):
+    """Attach only finished, safe patches to verified text."""
     if cancelled(directory):
         return
     blocks = []
@@ -973,7 +1075,7 @@ def publish_text(directory, page, patches):
                 if patch is not None:
                     candidate.update(replacementPNG=patch, replacementAllowed=True)
         blocks.append(candidate)
-    write_json(directory, 'text', dict(page, blocks=blocks))
+    write_json(directory, name, dict(page, blocks=blocks))
 
 
 def preserve_overlapping_lettering(blocks):
@@ -1071,6 +1173,29 @@ def block_identifier(component, box):
     return f'c{component}' if component > 0 else 't' + '_'.join(str(int(v)) for v in box)
 
 
+def check_isolated_glyphs(ocr, image, candidates):
+    """Keep the original graphic when contrast reversal changes a lone glyph.
+
+    Retain the transcription for review. No page coordinates, site names or
+    background colours determine whether an area gets read.
+    """
+    if not candidates:
+        return set()
+    import cv2
+    from unicodedata import normalize
+    inverted = [cv2.bitwise_not(image[y1:y2, x1:x2]) for _, (x1, y1, x2, y2) in candidates]
+    readings = recognize_crops(ocr, inverted)
+    if len(readings) != len(candidates):
+        raise ValueError('识字复核结果数量不完整')
+    protected = set()
+    for (block, _), check in zip(candidates, readings):
+        text = block['text']
+        if normalize('NFKC', check.strip()) != normalize('NFKC', text):
+            protected.add(block['id'])
+            block['uncertainFragments'] = [text]
+    return protected
+
+
 def page_block(component, box, text, uncertain, target, font, direction, gray, labels, stats, shared=False):
     import numpy as np
     height, width = gray.shape
@@ -1088,14 +1213,29 @@ def page_block(component, box, text, uncertain, target, font, direction, gray, l
             'replacementPNG': None, 'textStyle': style, 'bounds': bounds(target)}
 
 
+class ResolutionHistory:
+    """Keep one reader's last two size decisions, without text or window titles."""
+    def __init__(self):
+        self.key = None
+        self.small = 0
+
+    def predict(self, scope, width, height):
+        key = (scope, width, height)
+        if not scope or self.key != key:
+            self.key, self.small = key, 0
+        return bool(scope and self.small >= 2)
+
+    def observe(self, small):
+        self.small = min(self.small + 1, 2) if small else 0
+
+
 def recognize_page(directory, image, detector, ocr, restorer, repairs, refine_mask, device, pending, start, patch_jobs,
-                   make_patches=True):
+                   make_patches=True, early_translation=False, resolution_history=None, scope=None):
     import cv2
     import numpy as np
     detecting = time.monotonic()
     height, width = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    content = reader_content_bounds(gray)
     labels, stats, exterior = bubble_regions(gray)
     _, ink_labels, ink_stats, _ = cv2.connectedComponentsWithStats((gray < 215).astype(np.uint8), connectivity=8)
     hints = read_hints(directory)
@@ -1109,28 +1249,30 @@ def recognize_page(directory, image, detector, ocr, restorer, repairs, refine_ma
         write_state(directory, phase='detecting')
         detector.input_size = (resolution, resolution)
         raw, mask, found = detector(image)
-        content_boxes = [block for block in found if within_reader_content(block.xyxy, content)]
-        recovered = recover_candidates(raw, content_boxes, content)
+        # A dark margin may itself contain captions. Use the whole web viewport.
+        recovered = recover_candidates(raw, found)
         if recovered:
             mask = cv2.bitwise_or(mask, refine_mask(image, raw, recovered))
         counts = {'detected': len(found), 'recovered': len(recovered), 'supplemented': 0,
                   'grouped': 0, 'excluded': {}}
-        if len(content_boxes) < len(found):
-            counts['excluded']['outsidePage'] = len(found)-len(content_boxes)
-        return mask, separate_caption_lines(content_boxes) + recovered, counts
+        return mask, separate_caption_lines(found) + recovered, counts
 
     resolution = resolution_for(hints or [])
+    if resolution_history is not None:
+        likely_small = resolution_history.predict(scope, width, height)
+        if likely_small and pending and not hint_path.exists():
+            resolution = 1536
     text_mask, candidates, counts = detect(resolution)
     detection_seconds = time.monotonic() - detecting
     recognition_seconds = 0.0
     texts = {}
-    batch_size = 8 if device == 'mps' else 1
+    batch_size = 16
 
-    def decode(boxes, fonts, languages, stop_at_hints=False):
+    def decode(boxes, fonts, languages, stop_at_hints=False, **progress):
         nonlocal recognition_seconds
         started = time.monotonic()
         for completed, (_, component, box, text) in enumerate(recognized_boxes(
-                ocr, image, boxes, languages, fonts, directory, batch_size, text_mask), 1):
+                ocr, image, boxes, languages, fonts, directory, batch_size, text_mask, **progress), 1):
             texts[(component, tuple(box), fonts[component])] = text
             # Finish the current decoder batch before regrouping changed crops.
             if stop_at_hints and completed % batch_size == 0 and hint_path.exists():
@@ -1159,20 +1301,22 @@ def recognize_page(directory, image, detector, ocr, restorer, repairs, refine_ma
     review = 'unavailable' if pending and hints is None else 'complete'
     hints = hints or []
     detecting = time.monotonic()
+    if resolution_history is not None:
+        resolution_history.observe(bool(hints) and max(width, height) <= 1800 and resolution_for(hints) == 1536)
     if resolution_for(hints) > resolution:
         resolution = resolution_for(hints)
         text_mask, candidates, counts = detect(resolution)
-    supplemental = supplement_candidates(candidates, [hint for hint in hints if within_reader_content(hint['box'], content)])
+    supplemental = supplement_candidates(candidates, hints)
     counts['supplemented'] = len(supplemental)-len(candidates)
     boxes, fonts, languages, directions, extra, targets, skipped, shared = page_groups(
         supplemental, gray, labels, stats, exterior, ink_labels, ink_stats, counts['excluded'])
     counts['grouped'] = len(boxes)
     detection_seconds += time.monotonic()-detecting
 
-    def schedule_patches(jobs):
+    def schedule_patches(jobs, selected):
         patches = {}
         interiors = {}
-        for component, box in sorted(boxes, key=lambda pair: pair[0] < 0 and pair[0] not in shared):
+        for component, box in selected:
             interior = shared.get(component, component)
             if interior > 0 and interior not in interiors:
                 interiors[interior] = bubble_fill_region(labels, stats, interior)
@@ -1183,109 +1327,143 @@ def recognize_page(directory, image, detector, ocr, restorer, repairs, refine_ma
             patches[block_identifier(component, box)] = future
         return patches
 
-    patches = schedule_patches(patch_jobs) if make_patches else {}
-    decode([(c, b) for c, b in boxes if (c, tuple(b), fonts[c]) not in texts], fonts, languages)
-    write_state(directory, phase='verifying')
-    verifying = time.monotonic()
+    # Closed balloons can be filled while OCR runs. Only send artwork to the
+    # expensive background restorer after its text has been verified.
+    closed = [(c, b) for c, b in boxes if c > 0 or c in shared]
+    patches = schedule_patches(patch_jobs, closed) if make_patches else {}
+    isolated = []
+    # On dense pages start a separate request only for reviewed, stable
+    # balloons. Closed regions win deduplication and retain their reading order.
+    # Keep the complete text and final patch snapshot on the usual path.
+    split = (early_translation and review == 'complete' and len(boxes) >= 16
+             and sum(c > 0 or c in shared for c, _ in boxes[:8]) >= 3)
+    groups = (boxes[:8], boxes[8:]) if split else (boxes,)
     result, uncertainty_budget = [], [4]
-    for component, box in boxes:
-        if cancelled(directory):
-            write_state(directory, phase='cancelled'); return
-        text = texts[(component, tuple(box), fonts[component])]
-        original = text
-        hint = reliable_hint(box, hints, text, horizontal=not directions[component])
-        if hint and component < 0 and len(hint) >= 4:
-            text = hint
-        text = restore_voicing(text, box, hints)
-        text, uncertain = reconcile_fragments(ocr, image, box, text, hints, directory, uncertainty_budget)
-        uncertain += confirm_fragments(ocr, image, box, text, original, hints, directory, uncertainty_budget)
-        if not japanese_text(text, languages[component]):
-            if not punctuation_only(text):
+    verification_seconds = 0.0
+    for index, group in enumerate(groups):
+        decode([(c, b) for c, b in group if (c, tuple(b), fonts[c]) not in texts], fonts, languages,
+               **({'offset': index*8, 'total': len(boxes)} if split else {}))
+        write_state(directory, phase='verifying')
+        verifying = time.monotonic()
+        for component, box in group:
+            if cancelled(directory):
+                write_state(directory, phase='cancelled'); return
+            text = texts[(component, tuple(box), fonts[component])]
+            original = text
+            hint = reliable_hint(box, hints, text, horizontal=not directions[component])
+            if hint and component < 0 and len(hint) >= 4:
+                text = hint
+            text = restore_voicing(text, box, hints)
+            text, uncertain = reconcile_fragments(ocr, image, box, text, hints, directory, uncertainty_budget)
+            uncertain += confirm_fragments(ocr, image, box, text, original, hints, directory, uncertainty_budget)
+            if (component < 0 and component not in shared and not hint
+                    and not plausible_crop_text(text, box, fonts[component])):
                 skipped += 1
-                counts['excluded']['unreadable'] = counts['excluded'].get('unreadable', 0) + 1
-            else:
-                counts['excluded']['punctuation'] = counts['excluded'].get('punctuation', 0) + 1
-            continue
-        result.append(page_block(component, box, text, uncertain, targets[component], fonts[component],
-                                 directions[component], gray, labels, stats, shared=component in shared))
+                counts['excluded']['density'] = counts['excluded'].get('density', 0) + 1
+                continue
+            if not japanese_text(text, languages[component]):
+                if not punctuation_only(text):
+                    skipped += 1
+                    counts['excluded']['unreadable'] = counts['excluded'].get('unreadable', 0) + 1
+                else:
+                    counts['excluded']['punctuation'] = counts['excluded'].get('punctuation', 0) + 1
+                continue
+            result.append(page_block(component, box, text, uncertain, targets[component], fonts[component],
+                                     directions[component], gray, labels, stats, shared=component in shared))
+            if result[-1]['textStyle'] is not None and not hint and len(text) == 1:
+                isolated.append((result[-1], box))
+        verification_seconds += time.monotonic() - verifying
+        if split and index == 0:
+            opening = [block for block in unique_blocks(result) if block['textStyle'] is None]
+            if len(opening) >= 3:
+                publish_text(directory, {
+                    'blocks': opening, 'skippedCount': skipped, 'elapsed': time.monotonic()-start,
+                    'textOnly': not make_patches, 'review': review,
+                    'pendingRegions': len(boxes)-len(group)+len(result)-len(opening)
+                }, patches, name='opening')
+    if cancelled(directory):
+        write_state(directory, phase='cancelled')
+        return
+    verifying = time.monotonic()
+    protected = check_isolated_glyphs(ocr, image, isolated)
+    eligible = {b['id'] for b in unique_blocks(result) if b['textStyle'] is not None} - protected
+    opened = [(c, b) for c, b in boxes if block_identifier(c, b) in eligible]
+    verification_seconds += time.monotonic() - verifying
+    if make_patches:
+        patches.update(schedule_patches(patch_jobs, opened))
     timings = {'detection': detection_seconds, 'recognition': recognition_seconds,
-               'verification': time.monotonic() - verifying, 'visionWait': hint_wait}
+               'verification': verification_seconds, 'visionWait': hint_wait}
     finish_page(directory, result, skipped, patches, start, make_patches=make_patches,
                 retains_patches=not make_patches and review == 'complete',
                 timings=timings, review=review, counts=counts)
     if not make_patches and review == 'complete' and not cancelled(directory):
         def restore(next_directory, next_start, jobs):
-            patches = schedule_patches(jobs)
+            patches = schedule_patches(jobs, closed + opened)
             finish_page(next_directory, result, skipped, patches, next_start, review=review, counts=counts)
         return restore
 
 
-def load_manga_ocr(model_type, path):
-    """Load the upstream model, leaving its first decode for a real crop.
-
-    MangaOcr's constructor decodes example.jpg before we can apply the page
-    decoder settings. That throwaway decode delayed first-page results without
-    improving the measured real batch; keep the upstream package unmodified.
-    """
-    class FirstRealCropMangaOcr(model_type):
-        def __init__(self, model_path):
-            self._shiori_loading = True
-            try:
-                super().__init__(model_path)
-            finally:
-                self._shiori_loading = False
-
-        def __call__(self, image):
-            if self._shiori_loading:
-                return ''
-            return super().__call__(image)
-
-    return FirstRealCropMangaOcr(str(path))
+def detector_extent(length, longest, resolution):
+    # Preserve the original resize ratio plus a guard band for convolution.
+    # Only omit black letterbox padding, in complete network stride groups.
+    pixels = round(length * resolution / longest)
+    return min(resolution, ((pixels + 127) // 128 + 1) * 128)
 
 
-def keep_encoder_beam_order(model):
-    from transformers import DynamicCache, EncoderDecoderCache
+class ReaderDetector:
+    """Keep CTD postprocessing in its original square coordinate space."""
+    def __init__(self, factory, path, device):
+        import torch
+        # Loading on CPU first avoids a separate device copy for each checkpoint tensor.
+        self.detector = factory(path, device='cpu', input_size=1024, act='leaky')
+        self.detector.device = device
+        self.input_size = (1024, 1024)
+        if device == 'mps':
+            self.network = self.detector.net.to(device=device, memory_format=torch.channels_last)
+            self.detector.net = self.forward
 
-    class FixedImageFeatures(EncoderDecoderCache):
-        def reorder_cache(self, beam_idx):
-            # In Manga OCR's beam search, every beam for a crop has the same
-            # encoder features. Beam indices only select within that crop.
-            self.self_attention_cache.reorder_cache(beam_idx)
+    def __call__(self, image):
+        height, width = image.shape[:2]
+        self.shape = tuple(detector_extent(dim, max(height, width), self.input_size[0]) for dim in (height, width))
+        self.detector.input_size = self.input_size
+        return self.detector(image)
 
-    generate = model.generate
-    config = model.config.get_text_config(decoder=True)
+    def forward(self, features):
+        import torch
+        height, width = self.shape
+        region = features[:, :, :height, :width].contiguous(memory_format=torch.channels_last)
+        boxes, mask, lines = self.network(region)
 
-    def generate_for_crop(*args, **kwargs):
-        features = FixedImageFeatures(DynamicCache(config=config), DynamicCache(config=config))
-        return generate(*args, **kwargs, past_key_values=features)
+        def restore(tensor):
+            right = (features.shape[-1] - width) * tensor.shape[-1] // width
+            bottom = (features.shape[-2] - height) * tensor.shape[-2] // height
+            if not right and not bottom:
+                return tensor
+            return torch.nn.functional.pad(tensor, (0, right, 0, bottom))
 
-    model.generate = generate_for_crop
+        return boxes, restore(mask), restore(lines)
 
 
 def main():
+    import atexit
+    root = Path(sys.argv[1])
+    ocr = PageReader(root)
+    atexit.register(ocr.close)
     import cv2
-    import numpy as np
     import torch
-    from manga_ocr import MangaOcr
+    sys.path.insert(0, str(root/'ctd-0.2.5'))
     from comic_text_detector.inference import TextDetector
     from comic_text_detector.utils.textmask import refine_mask
-    from loguru import logger
-    logger.remove()
     torch.set_num_threads(4)
     cv2.setNumThreads(2)
-    root = Path(sys.argv[1])
     runtime = Path(sys.argv[2])
     device = 'mps' if torch.backends.mps.is_available() else 'cpu'
-    detector = TextDetector(root / 'models/comictextdetector.pt', device=device, input_size=1024, act='leaky')
-    ocr = load_manga_ocr(MangaOcr, root / 'models/manga')
-    ocr.model.generation_config.num_beams = 2
-    if (device == 'mps' and ocr.model.config.decoder.model_type == 'bert'
-            and ocr.model.generation_config.use_cache and ocr.model.generation_config.cache_implementation is None):
-        keep_encoder_beam_order(ocr.model)
+    detector = ReaderDetector(TextDetector, root / 'models/comictextdetector.pt', device)
     restorer = BackgroundRestorer(root / 'models/big-lama.pt')
     repairs = ThreadPoolExecutor(max_workers=1, thread_name_prefix='background-repair')
     write_state(runtime, phase='ready')
     deferred_patches = None
+    resolution_history = ResolutionHistory()
     for line in sys.stdin:
         request = json.loads(line)
         directory = Path(request['directory'])
@@ -1294,13 +1472,6 @@ def main():
         try:
             if cancelled(directory):
                 write_state(directory, phase='cancelled')
-                continue
-            if request.get('kind') == 'warmup':
-                if request.get('makePatches', True):
-                    repairs.submit(restorer.prepare)
-                if device == 'mps':
-                    detector.input_size = (1536, 1536)
-                    detector(np.full((768, 1536, 3), 255, dtype=np.uint8))
                 continue
             if request.get('kind') == 'patches':
                 plan, deferred_patches = deferred_patches, None
@@ -1325,7 +1496,9 @@ def main():
             deferred_patches = None
             restore = recognize_page(directory, image, detector, ocr, restorer, repairs, refine_mask,
                                      device, request.get('hintsPending', False), start, patch_jobs,
-                                     make_patches=request.get('makePatches', True))
+                                     make_patches=request.get('makePatches', True),
+                                     early_translation=request.get('earlyTranslation', False),
+                                     resolution_history=resolution_history, scope=request.get('detectionScope'))
             if restore is not None:
                 deferred_patches = (request.get('pageDigest'), restore)
         except Exception:

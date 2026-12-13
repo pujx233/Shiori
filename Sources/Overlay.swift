@@ -284,7 +284,7 @@ private final class BubbleEditor: NSWindowController, NSWindowDelegate {
     init() {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 354),
                             styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.title = "修正气泡"
+        panel.title = "编辑气泡"
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.level = .floating

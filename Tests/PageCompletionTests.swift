@@ -41,6 +41,19 @@ struct PageCompletionTests {
         let degraded = PageResult(options: options, pageDigest: key.digest, translation: translations(blocks),
                                    elapsed: 1, review: .unavailable)
         try check(!degraded.isReusable && lastSuccess.isReusable, "complete translation cannot hide an unreviewed OCR page")
+        var partial = shown!
+        partial.state = .interrupted
+        try check(partial.retrySeed(for: key, matching: full) == nil, "unconfirmed stream cannot seed a retry")
+        partial.recognition = full
+        try check(partial.retrySeed(for: key, matching: full)?.dialogues.count == 3 && !partial.isReusable,
+                  "confirmed partial result can supply a retry without becoming a whole page cache hit")
+        var otherWork = options
+        otherWork.context = "another book"
+        var changed = full
+        changed.blocks.removeLast()
+        try check(partial.retrySeed(for: PageKey(digest: "other", options: options), matching: full) == nil
+               && partial.retrySeed(for: PageKey(digest: key.digest, options: otherWork), matching: full) == nil
+               && partial.retrySeed(for: key, matching: changed) == nil, "retry requires identical page, work and OCR")
 
         for digest in ["two", "three"] {
             let entry = PageResult(options: options, pageDigest: digest, translation: translations(blocks), elapsed: 1)

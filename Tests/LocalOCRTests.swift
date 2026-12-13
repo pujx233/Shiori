@@ -18,13 +18,15 @@ struct LocalOCRTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("shiori-ocr-protocol-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        for directory in ["OCR/venv/bin", "OCR/models/manga"] {
+        for directory in ["OCR/venv/bin"] {
             try FileManager.default.createDirectory(at: root.appendingPathComponent(directory), withIntermediateDirectories: true)
         }
         let python = ProcessInfo.processInfo.environment["SHIORI_TEST_PYTHON"] ?? "/Library/Developer/CommandLineTools/usr/bin/python3"
         try FileManager.default.createSymbolicLink(atPath: root.appendingPathComponent("OCR/venv/bin/python").path, withDestinationPath: python)
-        for name in ["OCR/models/manga/pytorch_model.bin", "OCR/models/comictextdetector.pt"] {
-            try Data().write(to: root.appendingPathComponent(name))
+        for name in LocalOCR.componentPaths {
+            let path = root.appendingPathComponent("OCR").appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: path)
         }
         let script = #"""
         import json, sys, time, base64, os
@@ -75,6 +77,12 @@ struct LocalOCRTests {
                 continue
             hints = json.loads((directory/'hints.json').read_text())
             draft['review'] = 'unavailable' if hints is None else 'complete'
+            if mode == 'opening':
+                assert request['earlyTranslation'] and request['detectionScope'] == 'test-session'
+                write(directory/'opening.json', dict(draft, pendingRegions=1))
+                write(directory/'state.json', {'phase':'recognizing','completed':1,'total':2})
+                time.sleep(.25)
+                draft['blocks'].append(dict(block,id='b2',text='こんにちは'))
             if mode != 'legacy':
                 write(directory/'text.json', draft)
                 write(directory/'state.json', {'phase':'repairing'})
@@ -126,6 +134,12 @@ struct LocalOCRTests {
             _ = try ocr.recognize(page: page, runner: CommandRunner(), force: true, progress: { _ in }, onTextReady: { callbacks.append($0) })
             try check(callbacks.count == 1, "fast completion and done-only workers cannot lose or duplicate callback: " + value)
         }
+        try mode("opening"); callbacks = []
+        let complete = try ocr.recognize(page: page, runner: CommandRunner(), force: true,
+            earlyTranslation: true, detectionScope: "test-session", progress: { _ in }, onTextReady: { callbacks.append($0) })
+        try check(callbacks.map { $0.blocks.count } == [1, 2] && callbacks.first?.pendingRegions == 1
+                  && complete.pendingRegions == nil && ocr.recentRecognition(for: page)?.blocks.count == 2,
+                  "only the final reviewed snapshot enters the cache after a streamed opening")
         try mode("cancel")
         let runner = CommandRunner(), began = Date()
         var cancelledCalls = 0
@@ -183,7 +197,7 @@ struct LocalOCRTests {
         }
         let preparedOCR = try LocalOCR(support: root, resources: root, visionPreparation: preparation, visionHints: { _, _ in [] })
         defer { preparedOCR.shutdown() }
-        try preparedOCR.prepare(); try preparedOCR.prepare()
+        try preparedOCR.prepare(prepareVision: true); try preparedOCR.prepare(prepareVision: true)
         try check(preparationEntered.wait(timeout: .now() + 2) == .success, "prepare launches one asynchronous Vision initialization attempt")
         var cancelledBeforeRecognition = false
         _ = try preparedOCR.recognize(page: page, runner: CommandRunner(), progress: { text in
@@ -195,10 +209,10 @@ struct LocalOCRTests {
         _ = try preparedOCR.recognize(page: page, runner: CommandRunner(), progress: { _ in })
         try check(ProcessInfo.processInfo.systemUptime - hitStart < 0.2,
                   "the same page reuses its in-memory OCR while the old preparation unwinds")
-        try check(String(contentsOf: root.appendingPathComponent("warmups"), encoding: .utf8) == "warmup\n",
-                  "only one detector warmup is queued for a worker")
+        try check(!FileManager.default.fileExists(atPath: root.appendingPathComponent("warmups").path),
+                  "worker startup never queues a dummy detector page")
         preparationRelease.signal(); preparationQueue.sync {}
-        try preparedOCR.prepare(); preparationQueue.sync {}
+        try preparedOCR.prepare(prepareVision: true); preparationQueue.sync {}
         try check(preparationEntered.wait(timeout: .now()) == .timedOut, "prepare after real recognition cannot schedule a replacement warmup")
         preparedOCR.shutdown()
 
@@ -212,7 +226,7 @@ struct LocalOCRTests {
             _ = shutdownRelease.wait(timeout: .now() + 4)
         }
         let shutdownOCR = try LocalOCR(support: root, resources: root, visionPreparation: shutdownPreparation)
-        try shutdownOCR.prepare()
+        try shutdownOCR.prepare(prepareVision: true)
         try check(shutdownEntered.wait(timeout: .now() + 2) == .success, "shutdown test begins with preparation still running")
         shutdownOCR.shutdown()
         try check(shutdownCancelled.wait(timeout: .now()) == .success && shutdownFinished.wait(timeout: .now()) == .timedOut,

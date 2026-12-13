@@ -65,7 +65,8 @@ subjectKeyIdentifier = hash
     fingerprint = hashlib.sha1(certificate.read_bytes()).hexdigest().upper()
     run(['/usr/bin/security', 'unlock-keychain', '-p', password, str(keychain)])
     try:
-        for name, identifier in [('ShioriVision', 'local.sai.Shiori.Vision'), ('ShioriUV', 'local.sai.Shiori.UV')]:
+        for name, identifier in [('ShioriVision', 'local.sai.Shiori.Vision'),
+                                 ('ShioriReader', 'local.sai.Shiori.Reader'), ('ShioriUV', 'local.sai.Shiori.UV')]:
             helper = app / 'Contents/Helpers' / name
             if helper.exists():
                 run(['/usr/bin/codesign', '--force', '--sign', fingerprint, '--keychain', str(keychain),

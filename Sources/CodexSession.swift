@@ -1,6 +1,18 @@
 import Foundation
 import Darwin
 
+enum CodexSpeed {
+    static let key = "codexFast"
+
+    // Promote the active model's setting once. Future model changes must not
+    // re-enable a mode the user has since turned off.
+    static func migrate(_ defaults: UserDefaults) {
+        guard defaults.object(forKey: key) == nil else { return }
+        let model = defaults.string(forKey: "selectedModel") ?? "gpt-6.1-sol"
+        defaults.set(defaults.bool(forKey: key + "." + model), forKey: key)
+    }
+}
+
 // One official app-server process, with a fresh ephemeral conversation per page.
 // Only text/IDs cross this boundary; page geometry and erasure images stay local.
 final class CodexSession: @unchecked Sendable {
@@ -75,7 +87,11 @@ final class CodexSession: @unchecked Sendable {
 
     func translate(prompt: String, instructions: String, schema: Any, options: TranslationOptions,
                    runner: CommandRunner, onText: @escaping (String) throws -> Void) throws -> TranslationReply {
-        serial.lock(); defer { serial.unlock() }
+        while !serial.try() {
+            try runner.checkCancellation()
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+        defer { serial.unlock() }
         try runner.checkCancellation()
         let rpc = try connect(runner: runner)
         var threadID: String?, turnID: String?
@@ -101,7 +117,8 @@ final class CodexSession: @unchecked Sendable {
                     if messageID != itemID { messageID = itemID; text = "" }
                     guard text.utf8.count + delta.utf8.count <= 1024 * 1024 else { throw AppError.message("译文超出单页长度限制。") }
                     text += delta
-                    try onText(text)
+                    // In the flat wire format a completed value ends with a quote.
+                    if delta.utf8.contains(34) { try onText(text) }
                 case "item/completed":
                     if let item = params["item"] as? [String: Any], item["type"] as? String == "agentMessage",
                        let value = item["text"] as? String {
@@ -122,13 +139,13 @@ final class CodexSession: @unchecked Sendable {
             }
             let turn = try rpc.request("turn/start", params: [
                 "threadId": id, "input": [["type": "text", "text": prompt]],
-                "model": options.model, "effort": options.effort, "outputSchema": schema
+                "model": options.model, "effort": options.effort, "outputSchema": schema,
+                "serviceTierForTurn": options.fast ? "priority" : "default"
             ], runner: runner, deadline: deadline, onEvent: receive)
             turnID = (turn["turn"] as? [String: Any])?["id"] as? String
             while !completed { try receive(rpc.next(runner: runner, deadline: deadline)) }
             try runner.checkCancellation()
-            guard let data = (finalText ?? (text.isEmpty ? nil : text))?.data(using: .utf8),
-                  let result = try? JSONDecoder().decode(TranslationReply.self, from: data) else {
+            guard let result = TranslationStream.reply(finalText ?? text, final: true) else {
                 throw AppError.message("模型没有返回完整译文，请重试。")
             }
             // Unsubscribing releases this ephemeral page without accumulating a reading history.
@@ -268,41 +285,52 @@ private final class CodexRPC: @unchecked Sendable {
     }
 }
 
-// Only complete JSON item boundaries may be previewed. Quotes, escaped braces,
-// and split Unicode characters cannot turn an incomplete sentence into an item.
+// The wire format is a flat JSON object. Every bubble has a required string
+// property so no array position or ordering assumption can shift translations.
 enum TranslationStream {
+    static func schema(ids: [String]) -> [String: Any] {
+        var properties: [String: Any] = ["status": ["type": "string", "enum": ["ok", "partial", "refused", "unreadable"]],
+                                         "message": ["type": "string"]]
+        for id in ids { properties[id] = ["type": "string"] }
+        return ["type": "object", "additionalProperties": false, "properties": properties,
+                "required": ids + ["message", "status"]]
+    }
+
     static func preview(_ text: String, ocr: OCRPage) -> PageTranslation? {
         guard let value = reply(text) else { return nil }
         return try? value.resolve(ocr: ocr, allowIncomplete: true)
     }
 
-    static func reply(_ text: String) -> TranslationReply? {
+    static func reply(_ text: String, final: Bool = false) -> TranslationReply? {
+        guard !text.isEmpty, text.utf8.count <= 1024 * 1024 else { return nil }
         let bytes = Array(text.utf8)
-        guard bytes.count <= 1024 * 1024 else { return nil }
-        var closings: [UInt8] = [], quoted = false, escaped = false
-        var checkpoint: (Int, [UInt8])?
+        var quoted = false, escaped = false, value = false
+        var fields = 0, end = 0
         for (index, byte) in bytes.enumerated() {
             if quoted {
                 if escaped { escaped = false }
                 else if byte == 92 { escaped = true }
-                else if byte == 34 { quoted = false }
-                continue
-            }
-            if byte == 34 { quoted = true; continue }
-            if byte == 123 { closings.append(125) }
-            else if byte == 91 { closings.append(93) }
-            else if byte == 125 || byte == 93 {
-                guard closings.popLast() == byte else { return nil }
-                if byte == 125 && (closings == [125, 93] || closings.isEmpty) { checkpoint = (index + 1, Array(closings.reversed())) }
-            }
+                else if byte == 34 {
+                    quoted = false
+                    if value {
+                        end = index + 1
+                        fields += 1
+                        value = false
+                    }
+                }
+            } else if byte == 34 { quoted = true }
+            else if byte == 58 { value = true }
         }
-        struct PartialReply: Decodable {
-            var status: String?
-            var message: String?
-            let translations: [TranslationReply.Item]
-        }
-        guard let (end, suffix) = checkpoint,
-              let value = try? JSONDecoder().decode(PartialReply.self, from: Data(bytes[..<end] + suffix)) else { return nil }
-        return TranslationReply(status: value.status ?? "partial", message: value.message ?? "", translations: value.translations)
+        // Decode complete string pairs only. Count their keys separately because
+        // JSONDecoder collapses duplicate keys, including escaped equivalents.
+        guard end > 0 else { return nil }
+        let data = final ? Data(bytes) : Data(bytes[..<end] + [125])
+        guard var pairs = try? JSONDecoder().decode([String: String].self, from: data),
+              pairs.count == fields else { return nil }
+        let status = pairs.removeValue(forKey: "status")
+        let message = pairs.removeValue(forKey: "message")
+        if final && (status == nil || message == nil) { return nil }
+        return TranslationReply(status: status ?? "partial", message: message ?? "",
+                                translations: pairs.map { .init(id: $0.key, text: $0.value) })
     }
 }

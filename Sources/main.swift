@@ -222,17 +222,17 @@ func selfTest() throws {
         OCRBlock(id: "b1", text: "おはよう", bounds: bubble, replacementPNG: Data([1])),
         OCRBlock(id: "b2", text: "雨ですね", bounds: bubble, replacementPNG: Data([2]))
     ], skippedCount: 0, elapsed: 0)
-    let firstChunk = #"{"status":"ok","message":"","translations":[{"id":"b1","text":"早上好"}"#
-    let incompleteChunk = firstChunk + #",{"id":"b2","text":"还在输"#
+    let firstChunk = #"{"status":"ok","message":"","b1":"早上好""#
+    let incompleteChunk = firstChunk + #","b2":"还在输"#
     try check(TranslationStream.preview(firstChunk, ocr: originalOCR)?.dialogues.count == 1
               && TranslationStream.preview(incompleteChunk, ocr: originalOCR)?.dialogues.count == 1,
               "streaming displays complete bubbles while an unfinished next bubble remains hidden")
-    let escapedChunk = #"{"status":"ok","message":"","translations":[{"id":"b1","text":"括号 } 和引号 \" 保持完整 🌧"}"#
+    let escapedChunk = #"{"status":"ok","message":"","b1":"括号 } 和引号 \" 保持完整 🌧""#
     try check(TranslationStream.preview(escapedChunk, ocr: originalOCR)?.dialogues.first?.translation == "括号 } 和引号 \" 保持完整 🌧",
               "quoted braces, escaped quotes and Unicode do not split streamed dialogue")
-    let duplicateChunk = firstChunk + #",{"id":"b1","text":"重复"}"#
-    let foreignChunk = #"{"status":"ok","message":"","translations":[{"id":"foreign","text":"未知"}"#
-    let translationsFirst = #"{"translations":[{"id":"b1","text":"早上好"}"#
+    let duplicateChunk = firstChunk + #","b1":"重复""#
+    let foreignChunk = #"{"status":"ok","message":"","foreign":"未知""#
+    let translationsFirst = #"{"b1":"早上好""#
     try check(TranslationStream.preview(translationsFirst, ocr: originalOCR)?.dialogues.first?.translation == "早上好",
               "stream previews a completed translation before the response status arrives")
     try check(TranslationStream.preview(duplicateChunk, ocr: originalOCR) == nil
@@ -241,7 +241,7 @@ func selfTest() throws {
     try check(TranslationStream.preview(firstChunk.replacingOccurrences(of: "\"ok\"", with: "\"refused\""), ocr: originalOCR) == nil,
               "a refused reply cannot be previewed or turned into a success")
     do {
-        let unfinished = try JSONDecoder().decode(TranslationReply.self, from: Data((firstChunk + "]}").utf8))
+        guard let unfinished = TranslationStream.reply(firstChunk + "}", final: true) else { throw AppError.message("FAIL: valid JSON rejected") }
         _ = try unfinished.resolve(ocr: originalOCR)
         throw AppError.message("FAIL: incomplete final output accepted")
     } catch let error as AppError {

@@ -1,7 +1,10 @@
 Shiori — open-source components and design references
 
 Installed separately by SETUP_OCR.command:
-Manga OCR — https://github.com/kha-white/manga-ocr — Apache-2.0
+manga-ocr-nar-small — https://huggingface.co/muscgab/manga-ocr-nar-small
+Weights CC BY-NC-SA 4.0 (noncommercial). The model package, vocabulary and notices
+are installed separately. The Swift reader and Python adapter implement the published
+Core ML input layout. The model license and third-party notices are installed with it.
 Mokuro / Comic Text Detector — https://github.com/kha-white/mokuro
 LaMa — https://github.com/advimman/lama — Apache-2.0
 LaMa TorchScript weights — https://github.com/enesmsahin/simple-lama-inpainting/releases/tag/v0.1.0

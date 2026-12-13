@@ -40,6 +40,14 @@ class OCRSetupTests(unittest.TestCase):
         self.weights('model.bin', 'https://example.invalid/model', self.expected)
         self.assertEqual(self.calls, 0)
 
+    def test_nested_model_assets_are_checked_before_installation(self):
+        name = 'nar-small-81ff4f3/coreml/mangaocr_nar_small_fp16.mlpackage/Data/com.apple.CoreML/weights/weight.bin'
+        self.weights(name, 'https://example.invalid/weights', self.expected)
+        self.assertEqual((self.root/name).read_bytes(), self.payload)
+        self.context['verify_only'] = True
+        self.weights(name, 'https://example.invalid/weights', self.expected)
+        self.assertEqual(self.calls, 1)
+
     def test_repair_replaces_corrupt_model_after_verification(self):
         self.model.write_bytes(b'corrupt')
         self.weights('model.bin', 'https://example.invalid/model', self.expected)
@@ -51,6 +59,18 @@ class OCRSetupTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.weights('model.bin', 'https://example.invalid/model', '0' * 64)
         self.assertEqual(self.model.read_bytes(), b'previous file')
+        self.assertFalse(self.model.with_suffix('.download').exists())
+
+    def test_interrupted_download_cleans_partial_file(self):
+        def interrupted(_):
+            yield b'prefix'
+            raise OSError('interrupted')
+        response = self.context['requests'].get()
+        response.iter_content = interrupted
+        self.context['requests'].get = lambda *a, **k: response
+        with self.assertRaises(OSError):
+            self.weights('model.bin', 'https://example.invalid/model', self.expected)
+        self.assertFalse(self.model.exists())
         self.assertFalse(self.model.with_suffix('.download').exists())
 
     def test_verify_only_never_downloads(self):

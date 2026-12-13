@@ -4,12 +4,7 @@ import Foundation
 
 enum OCRInstallation {
     static var root: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Shiori/OCR") }
-    static var isReady: Bool {
-        FileManager.default.isExecutableFile(atPath: root.appendingPathComponent("venv/bin/python").path)
-            && ["models/manga/pytorch_model.bin", "models/comictextdetector.pt", "models/big-lama.pt"].allSatisfy {
-                FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path)
-            }
-    }
+    static var isReady: Bool { LocalOCR.componentsInstalled(at: root) }
     static func install(resources: URL, runner: CommandRunner, progress: @escaping (String) -> Void) throws {
         let result = try runner.run(executable: URL(fileURLWithPath: "/bin/zsh"),
             arguments: [resources.appendingPathComponent("install_ocr.sh").path], directory: resources,

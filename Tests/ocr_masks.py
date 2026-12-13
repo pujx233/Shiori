@@ -3,6 +3,7 @@ import base64
 from pathlib import Path
 import unittest
 import tempfile
+import sys
 import threading
 import time
 import json
@@ -14,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 import cv2
 import numpy as np
 
+sys.path.insert(0, str(Path(sys.prefix).parent/'ctd-0.2.5'))
 source = Path(__file__).resolve().parents[1] / 'Resources/ocr_worker.py'
 worker = {'__name__': 'worker_test'}
 exec(compile(source.read_text(), str(source), 'exec'), worker)
@@ -22,6 +24,84 @@ replacement_patch = worker['replacement_patch']
 
 def decode(value):
     return cv2.imdecode(np.frombuffer(base64.b64decode(value), np.uint8), cv2.IMREAD_UNCHANGED)
+
+
+class DecoderTests(unittest.TestCase):
+    def test_one_reader_preserves_order_for_partial_and_multiple_batches(self):
+        reader = worker['PageReader'].__new__(worker['PageReader'])
+        calls = []
+        def batch(images):
+            calls.append(len(images))
+            return [str(image) for image in images]
+        reader.batch = batch
+        self.assertEqual(reader.read([]), [])
+        self.assertEqual(reader.read(list(range(27))), list(map(str, range(27))))
+        self.assertEqual(calls, [16, 8, 3])
+
+    def test_one_reader_rejects_bad_packets_and_restarts_on_next_job(self):
+        from PIL import Image
+        import io
+        reader = worker['PageReader'].__new__(worker['PageReader'])
+        def process(data):
+            return SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(data), kill=lambda: None,
+                                   wait=lambda: None, poll=lambda: 0)
+        image = Image.new('RGB', (32, 16))
+        for payload in (b'', b'bad', b'[]', b'[123]', b'["a","b"]'):
+            reader.process = process(payload)
+            with self.assertRaises(RuntimeError):
+                reader.read([image])
+            self.assertIsNone(reader.process)
+        reader.start = lambda: setattr(reader, 'process', process(b'["ok"]\n'))
+        self.assertEqual(reader.read([image]), ['ok'])
+        reader.close()
+
+    def test_split_only_saturated_crops_in_reading_order(self):
+        from PIL import Image
+        reader = worker['PageReader'].__new__(worker['PageReader'])
+        for axis in [0, 1]:
+            data = np.full((80, 80), 255, dtype=np.uint8)
+            data[4:76, 4:32] = 70
+            data[4:76, 48:76] = 30
+            crop = Image.fromarray(data if axis == 0 else data.T)
+            sequence = []
+            def batch(images):
+                if len(images) == 1:
+                    return [None]
+                sequence.extend(int(np.asarray(image).min()) for image in images)
+                return ['一', '二']
+            reader.batch = batch
+            self.assertEqual(reader.read([crop]), ['一二'])
+            self.assertEqual(sequence, [30, 70] if axis == 0 else [70, 30])
+            inverted = Image.fromarray(255 - np.asarray(crop))
+            parts = worker['subdivide_text'](inverted)
+            self.assertEqual([255 - int(np.asarray(part).max()) for part in parts], sequence)
+        reader.batch = lambda images: [None] * len(images)
+        self.assertEqual(reader.read([crop, Image.new('RGB', (48, 36))]), ['', ''])
+
+    def test_model_input_handles_portrait_landscape_and_very_long_crops(self):
+        from PIL import Image
+        import struct
+        for shape in [(1, 1), (600, 45), (40, 50), (500, 16), (12, 6000)]:
+            value = worker['reader_input'](Image.new('RGB', shape, (25, 33, 60)))
+            h, w = struct.unpack('<HH', value[:4])
+            self.assertTrue(0 < h*w <= 324)
+            self.assertEqual(len(value), 4 + h*w*588)
+            self.assertEqual(value[4:4+588], b'\x19'*196 + b'\x21'*196 + b'\x3c'*196)
+
+    def test_detector_padding_never_cuts_into_resized_image(self):
+        for resolution in (1024, 1536):
+            for length in range(1, 2601):
+                size = worker['detector_extent'](length, 2600, resolution)
+                self.assertEqual(size % 128, 0)
+                self.assertGreaterEqual(size, min(resolution, round(resolution*length/2600)+128))
+                self.assertLessEqual(size, resolution)
+
+    def test_rejects_implausible_novel_on_a_tiny_sign(self):
+        plausible = worker['plausible_crop_text']
+        self.assertFalse(plausible('あ'*21, (0, 0, 57, 29), 21))
+        self.assertTrue(plausible('あ'*21, (0, 0, 57, 100), 21))
+        self.assertTrue(plausible('音楽室', (0, 0, 57, 29), 21))
+        self.assertTrue(plausible('あ'*21, (0, 0, 57, 29), 8))
 
 
 class UncertainFragmentTests(unittest.TestCase):
@@ -219,6 +299,22 @@ class TextHandoffTests(unittest.TestCase):
 
 
 class WholePageRecognitionTests(unittest.TestCase):
+    def test_resolution_history_needs_consistent_small_text_in_the_same_session(self):
+        history = worker['ResolutionHistory']()
+        predict = lambda: history.predict('reader', 1500, 920)
+        self.assertFalse(predict())
+        history.observe(True)
+        self.assertFalse(predict())
+        history.observe(True)
+        self.assertTrue(predict())
+        history.observe(False)
+        self.assertFalse(predict())
+        history.observe(True); history.observe(True)
+        self.assertFalse(history.predict('reader', 1500, 921))
+        history.observe(True); history.observe(True)
+        self.assertFalse(history.predict('other', 1500, 921))
+        self.assertFalse(history.predict(None, 1500, 921))
+
     def test_delayed_vision_supplements_all_detected_balloons_before_handoff(self):
         image = np.full((720, 750, 3), 220, np.uint8)
         detected = []
@@ -487,34 +583,19 @@ class GlyphReplacementTests(unittest.TestCase):
 
 
 class RecognitionTests(unittest.TestCase):
-    def test_reader_gutters_exclude_controls_but_do_not_clip_ordinary_dark_images(self):
-        gray = np.full((400, 600), 37, np.uint8)
-        gray[:370, 100:500] = 255
-        content = worker['reader_content_bounds'](gray)
-        self.assertEqual(content, [100, 0, 500, 370])
-        self.assertTrue(worker['within_reader_content']([200, 200, 240, 260], content))
-        self.assertFalse(worker['within_reader_content']([105, 380, 180, 395], content))
-        self.assertIsNone(worker['reader_content_bounds'](np.full((100, 100), 20, np.uint8)))
-
-    def test_model_loading_skips_only_the_constructor_example_decode(self):
-        calls = []
-        class UpstreamOCR:
-            def __init__(self, path):
-                calls.append(('load', path))
-                self.model = SimpleNamespace(generation_config=SimpleNamespace(num_beams=1))
-                self('upstream-example')
-
-            def __call__(self, value):
-                calls.append(('decode', value, self.model.generation_config.num_beams))
-                return 'おはよう'
-
-        ocr = worker['load_manga_ocr'](UpstreamOCR, Path('/local/model'))
-        self.assertEqual(calls, [('load', '/local/model')])
-        ocr.model.generation_config.num_beams = 2
-        self.assertEqual(ocr('real-crop'), 'おはよう')
-        self.assertEqual(calls[-1], ('decode', 'real-crop', 2))
-        self.assertEqual(ocr('next-crop'), 'おはよう')
-        self.assertEqual(calls[-1], ('decode', 'next-crop', 2))
+    def test_isolated_unstable_glyph_keeps_text_but_cannot_erase_artwork(self):
+        image = np.zeros((50, 80, 3), dtype=np.uint8)
+        image[:, :40] = 255
+        a, b = dict(id='left', text='せ'), dict(id='right', text='あ')
+        def check(_ocr, crops):
+            self.assertEqual([np.mean(crop) for crop in crops], [0, 255])
+            return ['ロ', 'あ']
+        with patch.dict(worker, recognize_crops=check):
+            protected = worker['check_isolated_glyphs'](None, image, [(a, (0, 0, 40, 50)), (b, (40, 0, 80, 50))])
+        self.assertEqual(protected, {'left'})
+        self.assertEqual(a['text'], 'せ')
+        self.assertEqual(a['uncertainFragments'], ['せ'])
+        self.assertNotIn('uncertainFragments', b)
 
     def test_parallel_detector_waits_for_complete_hints_and_cancel_does_not_hang(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -743,22 +824,15 @@ class RecognitionTests(unittest.TestCase):
         labels[400:405, 400:405] = 3
         self.assertEqual(set(worker['nearby_ink_ids'](labels, [20, 20, 100, 100])), {1, 2})
 
-    def test_recovery_keeps_missing_lettering_but_excludes_reader_controls_and_scrollbar(self):
-        image = np.full((400, 800, 3), 50, np.uint8)
-        image[:360, 200:600] = 255
-        image[:, 795:] = 255
+    def test_recovery_preserves_text_on_dark_sides_and_at_page_bottom(self):
         mask = np.zeros((400, 800), np.uint8)
-        mask[30:180, 220:235] = 220  # Missed elongated lettering.
-        mask[80:140, 400:440] = 220  # Existing detected dialogue.
-        mask[375:395, 410:450] = 220  # Reader control.
-        boxes = worker['recover_candidates'](mask, [SimpleNamespace(xyxy=[395,75,445,145])],
-            worker['reader_content_bounds'](cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)))
-        self.assertEqual(len(boxes), 1)
-        self.assertLess(boxes[0].xyxy[1], 30)
-        labels, stats, exterior = worker['bubble_regions'](cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
-        groups, _, _ = worker['group_candidates'](boxes, labels, stats, exterior)
-        self.assertEqual(len(groups), 1)
-        self.assertLess(next(iter(groups)), 0)
+        mask[30:180, 15:30] = 220
+        mask[80:140, 400:440] = 220  # Already covered by the detector.
+        mask[375:395, 410:450] = 220
+        mask[100:180, 760:780] = 220
+        boxes = worker['recover_candidates'](mask, [SimpleNamespace(xyxy=[395,75,445,145])])
+        self.assertEqual(len(boxes), 3)
+        self.assertEqual(sorted(box.xyxy[0] for box in boxes), [11, 406, 756])
 
     def test_same_overlapping_text_is_deduplicated_but_separate_repeated_bubbles_remain(self):
         blocks = [dict(id='a', text='まあこうなるか．．', textStyle='outlinedDark', bounds=dict(x=10,y=10,width=100,height=100)),

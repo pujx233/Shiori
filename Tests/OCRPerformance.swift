@@ -18,6 +18,7 @@ struct OCRPerformance {
         var label = "unspecified"
         var rounds = 2
         var google = false
+        var early = false
         var keepScratch = false
         var paths: [URL] = []
 
@@ -43,6 +44,7 @@ struct OCRPerformance {
                     }
                     rounds = value
                 case "--google": google = true
+                case "--early": early = true
                 case "--keep-scratch": keepScratch = true
                 case "--help", "-h": throw AppError.message(Self.usage)
                 default:
@@ -56,7 +58,7 @@ struct OCRPerformance {
 
         static let usage = """
         Usage: ocr-performance --resources PATH --engine-root PATH --output REPORT.json \
-          [--vision-helper PATH] [--label REVISION] [--rounds 2] [--google] [--scratch-parent PATH] [--keep-scratch] page-a.png page-b.png page-c.png
+          [--vision-helper PATH] [--label REVISION] [--rounds 2] [--google] [--early] [--scratch-parent PATH] [--keep-scratch] page-a.png page-b.png page-c.png
         """
     }
 
@@ -107,6 +109,7 @@ struct OCRPerformance {
             })
         #endif
         let google = options.google ? GoogleTranslationClient(concurrency: 6) : nil
+        let early = options.early && !options.google
         defer { ocr.shutdown(); google?.shutdown() }
         var rows: [[String: Any]] = []
         let startedAt = ISO8601DateFormatter().string(from: Date())
@@ -119,6 +122,7 @@ struct OCRPerformance {
                 "visionHelperCDHash": helperCDHash as Any? ?? NSNull(),
                 "visionInput": options.visionHelper == nil ? "in-memory" : "existing-worker-PNG",
                 "google": options.google, "forceGoogle": options.google,
+                "earlyTranslation": early,
                 "cacheIsolation": "new private scratch directory; removed unless --keep-scratch",
                 "privacy": "Report contains only input hashes, dimensions, counts and timings. Images, OCR and translations stay in scratch.",
                 "limits": "First page includes worker startup. Later pages reuse that worker. OS framework/model caches are not reset. Vision duration includes helper launch and local image handoff when helper mode is selected, and follows production fallback behavior. First render means the production offscreen compositor on MainActor, not a native overlay painted on screen. Preview render/write overhead is separately reported. Untranslated OCR omissions and failed layouts are different counts.",
@@ -171,7 +175,7 @@ struct OCRPerformance {
                                     })
                                     continuation.resume(returning: result.0)
                                 } else {
-                                    let result = try ocr.recognize(page: page, runner: runner, force: true, progress: { _ in }, onTextReady: {
+                                    let result = try ocr.recognize(page: page, runner: runner, force: true, earlyTranslation: early, progress: { _ in }, onTextReady: {
                                         observations.draft(sample, page: $0)
                                     })
                                     recognized.set(result); observations.finishOCR(sample, page: result)
@@ -314,7 +318,8 @@ private final class PerformanceObservations: @unchecked Sendable {
         if value.firstOCR == nil, !page.blocks.isEmpty { value.firstOCR = time }
         if value.firstSafeCallback == nil, safe > 0 { value.firstSafeCallback = time }
         if value.firstSafe == nil, safe > 0 { value.firstSafe = time }
-        value.drafts.append(["seconds": time, "blocks": page.blocks.count, "safeClosedPatches": safe, "ocrSkipped": page.skippedCount])
+        value.drafts.append(["seconds": time, "blocks": page.blocks.count, "safeClosedPatches": safe,
+                             "ocrSkipped": page.skippedCount, "pendingRegions": page.pendingRegions ?? 0])
         samples[id] = value
     }
     func finishOCR(_ id: Int, page: OCRPage) {

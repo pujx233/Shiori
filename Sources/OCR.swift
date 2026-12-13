@@ -141,6 +141,8 @@ struct OCRPage: Codable {
     var review: OCRReview = .complete
     var stages: OCRStageTimings? = nil
     var regions: OCRRegionCounts? = nil
+    // Only present on a reviewed opening group, never on a whole-page result.
+    var pendingRegions: Int? = nil
 
     func hasSameText(as other: OCRPage) -> Bool {
         review == other.review && blocks.count == other.blocks.count
@@ -149,6 +151,30 @@ struct OCRPage: Codable {
                     && a.translationKind == b.translationKind
             }
     }
+}
+
+// Python atomically renames each message into the job directory. Wake on those
+// changes, with a timed check for a stalled worker, missed event or cancellation.
+private final class JobChanges {
+    private let signal = DispatchSemaphore(value: 0)
+    private let source: DispatchSourceFileSystemObject?
+
+    init(_ directory: URL) {
+        let fd = open(directory.path, O_EVTONLY | O_CLOEXEC)
+        guard fd >= 0 else { source = nil; return }
+        let watcher = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write,
+                                                               queue: .global(qos: .userInitiated))
+        watcher.setEventHandler { [signal] in signal.signal() }
+        watcher.setCancelHandler { close(fd) }
+        source = watcher
+        watcher.resume()
+    }
+
+    func wait() {
+        _ = signal.wait(timeout: .now() + (source == nil ? 0.025 : 0.1))
+    }
+
+    deinit { source?.cancel() }
 }
 
 // The serial worker keeps its local models warm between pages. Cancellation and
@@ -166,7 +192,20 @@ final class LocalOCR: @unchecked Sendable {
     private var runtime: URL?
     private var log: FileHandle?
     private var deferredPatchesDigest: String?
-    static let engineVersion = "manga-ocr-22"
+    static let engineVersion = "nar-small-81ff4f3-1"
+    private static let readerFolder = "models/nar-small-81ff4f3/"
+    private static let package = readerFolder + "coreml/mangaocr_nar_small_fp16.mlpackage/"
+    static let componentPaths = [
+        readerFolder + "nar_vocabulary_6817.json", package + "Manifest.json",
+        package + "Data/com.apple.CoreML/model.mlmodel", package + "Data/com.apple.CoreML/weights/weight.bin",
+        "ctd-0.2.5/comic_text_detector/inference.py", "models/comictextdetector.pt", "models/big-lama.pt"
+    ]
+    static func componentsInstalled(at root: URL) -> Bool {
+        let files = FileManager.default
+        return files.isExecutableFile(atPath: root.appendingPathComponent("venv/bin/python").path)
+            && componentPaths.allSatisfy { files.fileExists(atPath: root.appendingPathComponent($0).path) }
+    }
+
 
     init(support: URL, resources: URL, engineRoot: URL? = nil,
          visionPreparation: OCRVisionPreparation? = nil,
@@ -199,10 +238,8 @@ final class LocalOCR: @unchecked Sendable {
     private func start() throws {
         if process?.isRunning == true { return }
         let python = root.appendingPathComponent("venv/bin/python")
-        guard FileManager.default.isExecutableFile(atPath: python.path),
-              FileManager.default.fileExists(atPath: root.appendingPathComponent("models/manga/pytorch_model.bin").path),
-              FileManager.default.fileExists(atPath: root.appendingPathComponent("models/comictextdetector.pt").path) else {
-            throw AppError.configuration("本地识字组件未安装，请在「应用设置…」中安装。")
+        guard Self.componentsInstalled(at: root) else {
+            throw AppError.configuration("请在「设置」中安装识字组件。")
         }
         cleanup()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("shiori-ocr-" + UUID().uuidString)
@@ -240,16 +277,11 @@ final class LocalOCR: @unchecked Sendable {
         runtime = nil; process = nil; deferredPatchesDigest = nil
     }
 
-    func prepare(makePatches: Bool = true) throws {
-        try serial.withLock {
-            let starting = process?.isRunning != true
-            try start()
-            if starting {
-                do { try send(["kind": "warmup", "directory": runtime!.path, "makePatches": makePatches]) }
-                catch { stopProcess(); cleanup(); throw error }
-            }
-        }
-        visionPreparation.schedule()
+    // No dummy detector request can get ahead of a real page. Standalone
+    // benchmarks can still opt into a separate, cancellable Vision dry run.
+    func prepare(prepareVision: Bool = false) throws {
+        try serial.withLock { try start() }
+        if prepareVision { visionPreparation.schedule() }
     }
 
     private func send(_ message: [String: Any]) throws {
@@ -273,6 +305,7 @@ final class LocalOCR: @unchecked Sendable {
         let job = runtime!.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: job) }
+        let changes = JobChanges(job)
         try page.encoded(.png).write(to: job.appendingPathComponent("page.png"))
         do { try send(["directory": job.path, "kind": "bubble"]) }
         catch {
@@ -312,16 +345,17 @@ final class LocalOCR: @unchecked Sendable {
                 default: break
                 }
             }
-            Thread.sleep(forTimeInterval: 0.05)
+            changes.wait()
         }
         stopProcess(); cleanup()
         throw AppError.message("这个气泡识字超时，请重试。")
     }
 
-    // The text callback has the final regions and OCR strings. Only background
-    // repairs can remain pending when translation starts.
+    // An opted-in reader may first receive a verified subset. Only the complete
+    // snapshot can populate the recognition cache or authorize deferred repairs.
     func recognize(page: CapturedPage, runner: CommandRunner, force: Bool = false,
-                   makePatches: Bool = true, progress: (String) -> Void,
+                   makePatches: Bool = true, earlyTranslation: Bool = false, detectionScope: String? = nil,
+                   progress: (String) -> Void,
                    onTextReady: ((OCRPage) -> Void)? = nil) throws -> OCRPage {
         serial.lock(); defer { serial.unlock() }
         try runner.checkCancellation()
@@ -337,10 +371,13 @@ final class LocalOCR: @unchecked Sendable {
         let job = runtime!.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: job) }
+        let changes = JobChanges(job)
         if !patchOnly { try page.encoded(.png).write(to: job.appendingPathComponent("page.png")) }
         progress(patchOnly ? "整理画面…" : "检查文字…")
+        let allowOpening = earlyTranslation && onTextReady != nil && !patchOnly
         do {
             try send(["directory": job.path, "kind": patchOnly ? "patches" : "page", "pageDigest": page.digest,
+                      "earlyTranslation": allowOpening, "detectionScope": detectionScope ?? "",
                       "hintsPending": !patchOnly, "makePatches": makePatches])
         }
         catch {
@@ -363,6 +400,7 @@ final class LocalOCR: @unchecked Sendable {
         var cancelStart: Date?
         var lastProgress = ""
         var deliveredText = false
+        var deliveredOpening = false
         struct State: Decodable {
             let phase: String
             var completed: Int?; var total: Int?; var page: OCRPage?; var message: String?
@@ -382,9 +420,16 @@ final class LocalOCR: @unchecked Sendable {
                 .flatMap { try? JSONDecoder().decode(State.self, from: $0) }
             if !runner.isCancelled, !deliveredText,
                let data = try? Data(contentsOf: job.appendingPathComponent("text.json")),
-               let text = try? JSONDecoder().decode(OCRPage.self, from: data) {
+               let text = try? JSONDecoder().decode(OCRPage.self, from: data), text.pendingRegions == nil {
                 deliveredText = true
                 onTextReady?(text)
+            } else if allowOpening, !deliveredOpening, !deliveredText, !runner.isCancelled,
+                      state?.phase == "recognizing" || state?.phase == "verifying",
+                      let data = try? Data(contentsOf: job.appendingPathComponent("opening.json")),
+                      let opening = try? JSONDecoder().decode(OCRPage.self, from: data),
+                      opening.review == .complete, (opening.pendingRegions ?? 0) > 0 {
+                deliveredOpening = true
+                onTextReady?(opening)
             }
             if let state {
                 switch state.phase {
@@ -394,7 +439,7 @@ final class LocalOCR: @unchecked Sendable {
                     throw AppError.message(state.message ?? "本地识字失败。")
                 case "done":
                     try runner.checkCancellation()
-                    guard let result = state.page else { throw AppError.message("识字结果不完整。") }
+                    guard let result = state.page, result.pendingRegions == nil else { throw AppError.message("识字结果不完整。") }
                     if !deliveredText { onTextReady?(result) }
                     try runner.checkCancellation()
                     if result.review == .complete {
@@ -409,9 +454,10 @@ final class LocalOCR: @unchecked Sendable {
                 ? "识字 \(state?.completed ?? 0)/\(state?.total ?? 0)"
                 : state?.phase == "repairing" ? "整理画面…"
                 : state?.phase == "verifying" ? "补充识字…"
-                : "加载识字模型…"
+                : FileManager.default.fileExists(atPath: runtime!.appendingPathComponent("state.json").path)
+                    ? "检查文字…" : "加载识字模型…"
             if message != lastProgress { progress(message); lastProgress = message }
-            Thread.sleep(forTimeInterval: 0.1)
+            changes.wait()
         }
         stopProcess(); cleanup()
         throw AppError.message("本地识字超时，请重试。")
@@ -488,7 +534,7 @@ final class LocalOCR: @unchecked Sendable {
     private static func helperTextHints(imageFile: URL, helper: URL, runner: CommandRunner?,
                                         timeout: TimeInterval) -> [[String: Any]]? {
         // A helper timeout must not cancel the page's mailbox: it still needs
-        // to deliver [] so detector/Manga OCR results can finish normally.
+        // to deliver [] so detector/NAR results can finish normally.
         let childRunner = CommandRunner()
         let cancellation = runner?.addCancellationHandler { childRunner.cancel() }
         defer { if let cancellation { runner?.removeCancellationHandler(cancellation) } }

@@ -58,7 +58,7 @@ final class WorkSettingsPanel: NSWindowController, NSTableViewDataSource, NSTabl
         self.selected = profile; self.profiles = profiles
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: showsStyle ? 510 : 420),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "作品用词"; window.isReleasedWhenClosed = false
+        window.title = "作品设置"; window.isReleasedWhenClosed = false
         super.init(window: window)
         let root = NSStackView(); root.orientation = .vertical; root.alignment = .leading; root.spacing = 9
         root.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
