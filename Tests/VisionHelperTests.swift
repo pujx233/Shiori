@@ -127,7 +127,7 @@ struct VisionHelperTests {
         for name in LocalOCR.componentPaths {
             let path = engine.appendingPathComponent(name)
             try files.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data().write(to: path)
+            try Data([1]).write(to: path)
         }
         let worker = #"""
         import json, sys, time

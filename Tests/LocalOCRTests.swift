@@ -26,12 +26,14 @@ struct LocalOCRTests {
         for name in LocalOCR.componentPaths {
             let path = root.appendingPathComponent("OCR").appendingPathComponent(name)
             try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data().write(to: path)
+            try Data([1]).write(to: path)
         }
         let script = #"""
         import json, sys, time, base64, os
         from pathlib import Path
         root = Path(sys.argv[1]).parent
+        if sys.argv[3:] == ['--prepare-reader']:
+            with (root/'reader-starts').open('a') as log: log.write('prepare\n')
         if (root/'mode').read_text() == 'broken-pipe':
             os.close(0)
             time.sleep(1)
@@ -83,9 +85,52 @@ struct LocalOCRTests {
                 write(directory/'state.json', {'phase':'recognizing','completed':1,'total':2})
                 time.sleep(.25)
                 draft['blocks'].append(dict(block,id='b2',text='こんにちは'))
+            if mode == 'closed-update':
+                block['readingOrder'] = 0
+                draft['skippedCount'] = 1
+                draft['skippedBlocks'] = [dict(block,id='manual',text='',readingOrder=1)]
+                draft['blocks'].append(dict(block,id='open',text='ドン',textStyle='outlinedDark',readingOrder=2))
+            if mode in ('open-updates', 'open-cancel'):
+                draft['blocks'].extend(dict(block, id=name, textStyle='outlinedDark') for name in ('a','b','c'))
             if mode != 'legacy':
                 write(directory/'text.json', draft)
                 write(directory/'state.json', {'phase':'repairing'})
+            if mode == 'closed-update':
+                png = base64.b64encode((directory/'page.png').read_bytes()).decode()
+                write(directory/'closed.json', {'b1':png, 'manual':png, 'open':png, 'unknown':png})
+                deadline = time.monotonic() + 3
+                while not (root/'closed-seen').exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                if not (root/'closed-seen').exists():
+                    write(directory/'state.json', {'phase':'error','message':'Preview waited for the open patch'})
+                    continue
+                for item in draft['blocks'] + draft['skippedBlocks']:
+                    item.update(replacementPNG=png,replacementAllowed=True)
+                write(directory/'state.json', {'phase':'done','page':draft})
+                continue
+            if mode in ('open-updates', 'open-cancel'):
+                png = base64.b64encode((directory/'page.png').read_bytes()).decode()
+                first = {'a':png, 'b':'not-base64', 'c':'YnJva2Vu', 'b1':png, 'unknown':png}
+                updates = [('open', first), ('closed', {'b1':png, 'c':png}), ('open', dict(first, b=png))]
+                for index, (name, value) in enumerate(updates, 1):
+                    write(directory/(name+'.json'), value)
+                    deadline = time.monotonic()+3
+                    while not (root/('seen-'+str(index))).exists() and not (directory/'cancel').exists():
+                        if time.monotonic() >= deadline: break
+                        time.sleep(.01)
+                    if (directory/'cancel').exists():
+                        write(directory/'state.json', {'phase':'cancelled'})
+                        break
+                    if not (root/('seen-'+str(index))).exists():
+                        write(directory/'state.json', {'phase':'error','message':'Missing preview '+str(index)})
+                        break
+                    # Atomic rewrite of identical cumulative data must be a no-op.
+                    write(directory/(name+'.json'), value)
+                else:
+                    for item in draft['blocks']:
+                        item.update(replacementPNG=png,replacementAllowed=True)
+                    write(directory/'state.json', {'phase':'done','page':draft})
+                continue
             if mode == 'cancel':
                 while directory.exists() and not (directory/'cancel').exists(): time.sleep(.01)
                 if directory.exists(): write(directory/'state.json', {'phase':'cancelled'})
@@ -120,6 +165,8 @@ struct LocalOCRTests {
         })
         try check(callbacks.count == 1 && callbacks[0].blocks[0].replacementAllowed == false,
                   "text-ready callback fires once and draft cannot erase source pixels")
+        let readerStarts = root.appendingPathComponent("reader-starts")
+        try check(!FileManager.default.fileExists(atPath: readerStarts.path), "direct OCR starts without reader preflight")
         try check(Date().timeIntervalSince(readyAt!) > 0.15 && result.blocks[0].replacementPNG == Data("patch".utf8),
                   "text arrives before delayed repairs and final carries repaired pixels")
         var cachedCalls = 0
@@ -140,6 +187,70 @@ struct LocalOCRTests {
         try check(callbacks.map { $0.blocks.count } == [1, 2] && callbacks.first?.pendingRegions == 1
                   && complete.pendingRegions == nil && ocr.recentRecognition(for: page)?.blocks.count == 2,
                   "only the final reviewed snapshot enters the cache after a streamed opening")
+        try mode("closed-update"); callbacks = []
+        let manual = Dialogue(location: "manual", original: "はい", translation: "好", userEdited: true)
+        let closed = try TranslationPipeline.run(runner: CommandRunner(), corrections: [manual], recognize: { ready in
+            try ocr.recognize(page: page, runner: CommandRunner(), force: true, progress: { _ in }, onTextReady: {
+                callbacks.append($0)
+                ready($0)
+            })
+        }, translate: { source, _, _ in
+            guard source.blocks.map(\.id) == ["b1", "open"] else { throw AppError.message("unexpected request") }
+            return PageTranslation(summary: "", dialogues: source.blocks.map { Dialogue.recognized($0, text: "译文") }, notes: "")
+        }, preview: { partial, _, _ in
+            if partial.dialogues.map(\.location) == ["b1", "manual"],
+               partial.dialogues.allSatisfy({ $0.replacementAllowed == true }) {
+                try? Data().write(to: root.appendingPathComponent("closed-seen"))
+            }
+        })
+        try check(callbacks.count == 2 && callbacks[0].hasSameText(as: callbacks[1])
+                  && callbacks[1].blocks.map(\.replacementAllowed) == [true, false]
+                  && callbacks[1].skippedBlocks?.first?.replacementAllowed == true,
+                  "one closed patch update preserves text and edits, ignoring unknown IDs and open artwork")
+        try check(closed.timings.translationBatches == 1 && closed.translation.untranslatedCount == 0
+                  && closed.translation.dialogues.map(\.translation) == ["译文", "好", "译文"]
+                  && ocr.recentRecognition(for: page)?.blocks.last?.replacementAllowed == true,
+                  "safe dialogue is visible before slow artwork, without retranslating or caching a draft")
+        let artwork = try CapturedPage(image: NSImage(size: NSSize(width: 84, height: 80), flipped: false) { bounds in
+            NSColor.white.setFill(); bounds.insetBy(dx: 5, dy: 5).fill(); return true
+        }.cgImage(forProposedRect: nil, context: nil, hints: nil)!)
+        try mode("open-cancel"); callbacks = []
+        let cancelOpen = CommandRunner()
+        do {
+            _ = try ocr.recognize(page: artwork, runner: cancelOpen, progress: { _ in }, onTextReady: { value in
+                callbacks.append(value)
+                if value.blocks[1].replacementAllowed == true { cancelOpen.cancel() }
+            })
+            throw AppError.message("FAIL: cancelled open repair was accepted")
+        } catch is CancellationError {
+            try check(callbacks.count == 2 && ocr.recentRecognition(for: artwork) == nil,
+                      "cancellation after an open patch suppresses later snapshots and cache writes")
+        }
+        try mode("open-updates"); callbacks = []
+        let openRunner = CommandRunner()
+        var previews: [[String]] = []
+        let streamed = try TranslationPipeline.run(runner: openRunner, recognize: { ready in
+            try ocr.recognize(page: artwork, runner: openRunner, progress: { _ in }, onTextReady: { value in
+                callbacks.append(value)
+                ready(value)
+            })
+        }, translate: { source, _, _ in
+            guard source.blocks.map(\.id) == ["b1", "a", "b", "c"] else { throw AppError.message("Invalid patch request") }
+            return PageTranslation(summary: "", dialogues: source.blocks.map { Dialogue.recognized($0, text: "译文") }, notes: "")
+        }, preview: { partial, timings, _ in
+            guard timings.ocrCompletion == nil else { return }
+            previews.append(partial.dialogues.map(\.location))
+            if ocr.recentRecognition(for: artwork) == nil {
+                try? Data().write(to: root.appendingPathComponent("seen-\(previews.count)"))
+            }
+        })
+        try check(previews == [["a"], ["b1", "a"], ["b1", "a", "b"]] && callbacks.count == 4
+                  && callbacks.allSatisfy { $0.hasSameText(as: streamed.recognition) },
+                  "cumulative open patches coexist with closed patches and reject damaged, unknown and wrong-style IDs")
+        try check(streamed.timings.translationBatches == 1 && streamed.timings.firstResult! < streamed.timings.ocrCompletion!
+                  && streamed.translation.dialogues.map(\.location) == ["b1", "a", "b", "c"]
+                  && ocr.recentRecognition(for: artwork)?.blocks.allSatisfy({ $0.replacementAllowed == true && $0.verifiedOpenPNG == nil }) == true,
+                  "streaming open artwork starts one translation and caches only the independent terminal snapshot")
         try mode("cancel")
         let runner = CommandRunner(), began = Date()
         var cancelledCalls = 0
@@ -197,8 +308,8 @@ struct LocalOCRTests {
         }
         let preparedOCR = try LocalOCR(support: root, resources: root, visionPreparation: preparation, visionHints: { _, _ in [] })
         defer { preparedOCR.shutdown() }
-        try preparedOCR.prepare(prepareVision: true); try preparedOCR.prepare(prepareVision: true)
-        try check(preparationEntered.wait(timeout: .now() + 2) == .success, "prepare launches one asynchronous Vision initialization attempt")
+        try preparedOCR.prepare(); try preparedOCR.prepare()
+        try check(preparationEntered.wait(timeout: .now() + 2) == .success, "default startup schedules one asynchronous Vision preparation")
         var cancelledBeforeRecognition = false
         _ = try preparedOCR.recognize(page: page, runner: CommandRunner(), progress: { text in
             if text == "检查文字…" { cancelledBeforeRecognition = preparationCancelled.wait(timeout: .now()) == .success }
@@ -211,6 +322,8 @@ struct LocalOCRTests {
                   "the same page reuses its in-memory OCR while the old preparation unwinds")
         try check(!FileManager.default.fileExists(atPath: root.appendingPathComponent("warmups").path),
                   "worker startup never queues a dummy detector page")
+        try check(try String(contentsOf: readerStarts, encoding: .utf8) == "prepare\n",
+                  "repeated startup prepares the reader once and reuses it for the first page")
         preparationRelease.signal(); preparationQueue.sync {}
         try preparedOCR.prepare(prepareVision: true); preparationQueue.sync {}
         try check(preparationEntered.wait(timeout: .now()) == .timedOut, "prepare after real recognition cannot schedule a replacement warmup")

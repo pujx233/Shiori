@@ -30,6 +30,7 @@ final class MangaOverlay {
     private var processID: pid_t = 0
     private var topInset: CGFloat = 32
     private var entryID: String?
+    private var drawing: PageDrawing?
     private var tracking: Timer?
     private var sourceSize: CGSize?
     private var contentRect: CGRect = .zero
@@ -40,6 +41,8 @@ final class MangaOverlay {
     private var selecting = false
     private var selectedID: String?
     private var editor: BubbleEditor?
+    private(set) var selectionDraft: Dialogue?
+    var draft: (source: String, translation: String)? { editor?.draft }
     private var pendingAction: BubbleEditAction?
     var onBubbleAction: ((String, BubbleEditAction) -> Void)?
     var onEditingChanged: ((Bool) -> Void)?
@@ -63,6 +66,17 @@ final class MangaOverlay {
         panel.contentView = canvas
         panel.onCancel = { [weak self] in self?.endCorrection() }
         canvas.onSelect = { [weak self] id in self?.editBubble(id) }
+        canvas.onRegion = { [weak self] value in
+            guard let self, self.selecting, self.editor == nil,
+                  let rect = value.bounds?.rect(in: self.canvas.bounds.size) else { return }
+            self.selectionDraft = value
+            self.presentEditor(for: value, rect: rect)
+            self.editor?.onAction?(.recognize)
+        }
+        canvas.onDraw = { [weak self] ids in
+            guard let self, self.wantsVisible, self.panel.isVisible else { return }
+            self.drawing?.record(ids)
+        }
         canvas.onCancel = { [weak self] in self?.endCorrection() }
         peekPanel.title = "临时译文"
         peekPanel.isOpaque = false; peekPanel.backgroundColor = .clear
@@ -78,11 +92,20 @@ final class MangaOverlay {
         background.addSubview(peekLabel)
     }
 
-    func show(_ entry: PageResult, page: CapturedPage, windowID: CGWindowID, processID: pid_t, topInset: CGFloat) {
+    func show(_ entry: PageResult, page: CapturedPage, windowID: CGWindowID, processID: pid_t, topInset: CGFloat,
+              progressive: Bool = false) {
         if selecting && (self.windowID != windowID || pageDigest != page.digest) { endCorrection() }
         if pageDigest != nil && pageDigest != page.digest { canvas.setCorrectionCandidates([]) }
         self.windowID = windowID; self.processID = processID; self.topInset = topInset
         pageDigest = page.digest
+        if drawing !== entry.drawing {
+            canvas.finishReveal()
+            drawing = entry.drawing
+            if progressive, drawing != nil, !selecting,
+               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                canvas.beginReveal()
+            }
+        }
         let identity = entry.id
         if entryID != identity || contentRect != page.contentRect {
             let began = Date()
@@ -103,7 +126,15 @@ final class MangaOverlay {
             }
         }
         updatePosition()
+        // A quick sequence of main-queue previews can otherwise replace the
+        // first displayable line before AppKit reaches its next drawing pass.
+        if panel.isVisible, entry.state == .translating, drawing?.firstDraw == nil,
+           !canvas.items.isEmpty, !canvas.showOriginal {
+            canvas.displayIfNeeded()
+        }
     }
+
+    func finishReveal() { canvas.finishReveal() }
 
     var isVisible: Bool { panel.isVisible }
     var isRetained: Bool { wantsVisible }
@@ -115,7 +146,7 @@ final class MangaOverlay {
 
     @discardableResult
     func beginCorrection() -> Bool {
-        guard wantsVisible, !canvas.bubbles.isEmpty else { return false }
+        guard wantsVisible else { return false }
         if selecting { editor?.showWindow(nil); return true }
         selecting = true
         panel.selecting = true
@@ -131,7 +162,7 @@ final class MangaOverlay {
 
     func endCorrection() {
         guard selecting else { return }
-        selecting = false; selectedID = nil; pendingAction = nil
+        selecting = false; selectedID = nil; pendingAction = nil; selectionDraft = nil
         editor?.onClose = nil
         editor?.close(); editor = nil
         canvas.selecting = false; canvas.selectedID = nil
@@ -147,8 +178,7 @@ final class MangaOverlay {
         pendingAction = nil
         if let error { editor.finish(error: error); return }
         if let dialogue { editor.update(dialogue) }
-        if case .recognize? = action, dialogue == nil { editor.finish(error: nil, message: "识字完成") }
-        else { editor.finish(error: nil) }
+        editor.finish(error: nil)
         if case .save? = action { endCorrection() }
         if case .restoreOriginal? = action { endCorrection() }
     }
@@ -158,7 +188,11 @@ final class MangaOverlay {
         editor?.showRecognizedSource(text, translating: translating)
     }
 
-    func hide() { wantsVisible = false; endCorrection(); panel.orderOut(nil); peekPanel.orderOut(nil); tracking?.invalidate(); tracking = nil }
+    func hide() {
+        wantsVisible = false
+        tracking?.invalidate(); tracking = nil
+        suspendPosition()
+    }
 
     func stop() { hide(); tracking?.invalidate(); tracking = nil }
 
@@ -174,8 +208,14 @@ final class MangaOverlay {
 
     private func editBubble(_ id: String) {
         guard selecting, pendingAction == nil, let bubble = canvas.bubbles.first(where: { $0.dialogue.location == id }) else { return }
-        selectedID = id; canvas.selectedID = id
-        if editor == nil {
+        presentEditor(for: bubble.dialogue, rect: bubble.rect)
+    }
+
+    private func presentEditor(for dialogue: Dialogue, rect: CGRect) {
+        guard editor == nil else { editor?.showWindow(nil); return }
+        selectedID = dialogue.location; canvas.selectedID = selectedID
+        canvas.selectionRect = selectionDraft == nil ? nil : rect
+        do {
             let value = BubbleEditor()
             value.onClose = { [weak self] in self?.endCorrection() }
             value.onAction = { [weak self] action in
@@ -186,53 +226,116 @@ final class MangaOverlay {
             }
             editor = value
         }
-        editor?.update(bubble.dialogue)
-        let rect = bubble.rect
+        editor?.update(dialogue)
         let screenRect = NSRect(x: panel.frame.minX + rect.minX, y: panel.frame.maxY - rect.maxY,
                                 width: rect.width, height: rect.height)
         editor?.present(near: screenRect, in: panel.frame)
     }
 
+    private func dismissPeek() {
+        if peekPanel.isVisible { peekPanel.orderOut(nil) }
+        peekID = nil
+    }
+
+    // Associate a resumed card with a capture that began after it was hidden.
+    // A capture already in flight when the user switches apps cannot reopen it.
+    struct CorrectionVisibility {
+        private(set) var suspendedID: UUID?
+
+        mutating func suspend() {
+            if suspendedID == nil { suspendedID = UUID() }
+        }
+
+        mutating func accept(readerForeground: Bool, shioriForeground: Bool, validated: UUID?) -> Bool {
+            if let id = suspendedID {
+                guard validated == id, readerForeground else { return false }
+                suspendedID = nil
+                return true
+            }
+            return validated == nil && (readerForeground || shioriForeground)
+        }
+    }
+    private var correctionVisibility = CorrectionVisibility()
+    var suspendedCorrectionID: UUID? { correctionVisibility.suspendedID }
+
+    func resumeCorrection(afterValidating id: UUID?) {
+        guard let id, id == suspendedCorrectionID, selecting, wantsVisible else { return }
+        positionOverlay(validated: id)
+    }
+
+    private func suspendPosition() {
+        canvas.finishReveal()
+        needsValidation = true
+        if panel.isVisible { panel.orderOut(nil) }
+        dismissPeek()
+        guard selecting, wantsVisible else {
+            correctionVisibility = CorrectionVisibility()
+            if selecting { endCorrection() }
+            return
+        }
+        correctionVisibility.suspend()
+        panel.ignoresMouseEvents = true
+        canvas.cancelDrag()
+        if let card = editor?.window {
+            card.ignoresMouseEvents = true
+            if card.isVisible { card.orderOut(nil) }
+        }
+    }
+
     private func updatePosition() {
-        guard wantsVisible, let windowID,
-              let windows = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
-              let info = windows.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID }),
-              (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == processID,
+        if !selecting { correctionVisibility = CorrectionVisibility() }
+        guard suspendedCorrectionID == nil else { return }
+        guard wantsVisible, !needsValidation else { suspendPosition(); return }
+        positionOverlay(validated: nil)
+    }
+
+    private func positionOverlay(validated: UUID?) {
+        // One window snapshot keeps geometry, foreground checks and z-order
+        // consistent even if the reader moves while this timer fires.
+        guard let windowID,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+              let index = windows.firstIndex(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID })
+        else { suspendPosition(); return }
+        let info = windows[index]
+        guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == processID,
               let values = info[kCGWindowBounds as String] as? [String: Any],
               let cgFrame = CGRect(dictionaryRepresentation: values as CFDictionary),
               cgFrame.size == sourceSize,
-              let primary = NSScreen.screens.first else {
-            needsValidation = true; panel.orderOut(nil); peekPanel.orderOut(nil); return
+              let primary = NSScreen.screens.first else { suspendPosition(); return }
+        if selecting {
+            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let readerForeground = frontPID == processID &&
+                ReaderCapture.visibleWindowID(processID: processID, windows: windows) == windowID
+            guard correctionVisibility.accept(readerForeground: readerForeground,
+                shioriForeground: frontPID == ProcessInfo.processInfo.processIdentifier, validated: validated)
+            else { suspendPosition(); return }
         }
         // CGWindow coordinates start at the primary screen's top-left; AppKit starts at bottom-left.
         let frame = CGRect(x: cgFrame.minX + contentRect.minX,
                            y: primary.frame.maxY - cgFrame.minY - contentRect.maxY,
                            width: contentRect.width, height: contentRect.height)
-        // Prepare layout even when the reader is behind another app or minimized.
         if panel.frame != frame { panel.setFrame(frame, display: true) }
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let editingForeground = selecting && frontPID == ProcessInfo.processInfo.processIdentifier
-        let readerForeground = ReaderCapture.isForeground(windowID: windowID, processID: processID)
-        if selecting && !readerForeground && !editingForeground {
-            endCorrection(); return
-        }
-        let stackInfo = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let stack = stackInfo.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.intValue }
-        guard (info[kCGWindowIsOnscreen as String] as? Bool) == true, stack.contains(Int(windowID)) else {
-            needsValidation = true; panel.orderOut(nil); peekPanel.orderOut(nil); return
-        }
-        guard !needsValidation else { panel.orderOut(nil); peekPanel.orderOut(nil); return }
         // Read current modifiers without installing a global keyboard monitor or requesting access.
-        canvas.updateModifierFlags(NSEvent.modifierFlags)
-        let readerIndex = stack.firstIndex(of: Int(windowID))
-        let adjacent = readerIndex.map { $0 > 0 && stack[$0-1] == panel.windowNumber } ?? false
+        let flags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        canvas.updateModifierFlags(flags)
+        let adjacent = index > 0 && (windows[index-1][kCGWindowNumber as String] as? NSNumber)?.intValue == panel.windowNumber
         if !panel.isVisible || !adjacent { panel.order(.above, relativeTo: Int(windowID)) }
-        updatePeek(windows: stackInfo)
+        if validated != nil {
+            needsValidation = false
+            panel.ignoresMouseEvents = false
+            editor?.window?.ignoresMouseEvents = false
+            editor?.window?.orderFront(nil)
+        }
+        guard !selecting, flags.contains([.control, .shift]), flags.intersection([.command, .option]).isEmpty
+        else { dismissPeek(); return }
+        updatePeek(windows: windows, primaryTop: primary.frame.maxY)
     }
 
-    private func updatePeek(windows: [[String: Any]]) {
-        let flags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    private func updatePeek(windows: [[String: Any]], primaryTop: CGFloat) {
         let pointer = NSEvent.mouseLocation
+        guard let windowID, panel.isVisible, panel.frame.contains(pointer),
+              let dialogue = canvas.dialogue(at: CGPoint(x: pointer.x-panel.frame.minX, y: panel.frame.maxY-pointer.y))
+        else { dismissPeek(); return }
         let surfaces = windows.compactMap { window -> OverlaySurface? in
             guard let id = (window[kCGWindowNumber as String] as? NSNumber)?.intValue,
                   let value = window[kCGWindowBounds as String] as? [String: Any],
@@ -240,15 +343,10 @@ final class MangaOverlay {
             return OverlaySurface(id: id, frame: frame, layer: (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0,
                                   alpha: (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1)
         }
-        let globalPoint = CGPoint(x: pointer.x, y: (NSScreen.screens.first?.frame.maxY ?? 0)-pointer.y)
-        guard !selecting, flags.contains([.control, .shift]), flags.intersection([.command, .option]).isEmpty,
-              let windowID, ReaderWindowVisibility.pointerHitsReader(globalPoint, target: Int(windowID),
-                  surfaces: surfaces, ignoring: [panel.windowNumber, peekPanel.windowNumber]),
-              panel.isVisible, panel.frame.contains(pointer),
-              let dialogue = canvas.dialogue(at: CGPoint(x: pointer.x-panel.frame.minX, y: panel.frame.maxY-pointer.y)),
-              !dialogue.translation.isEmpty else {
-            peekPanel.orderOut(nil); peekID = nil; return
-        }
+        let globalPoint = CGPoint(x: pointer.x, y: primaryTop-pointer.y)
+        guard ReaderWindowVisibility.pointerHitsReader(globalPoint, target: Int(windowID),
+              surfaces: surfaces, ignoring: [panel.windowNumber, peekPanel.windowNumber])
+        else { dismissPeek(); return }
         // Pointer peeks are also tied to the reader's position in the window
         // stack. A foreground app covers the card and still receives all input.
         let identity = dialogue.location + dialogue.original + dialogue.translation
@@ -266,14 +364,15 @@ final class MangaOverlay {
         let available = panel.frame.intersection(panel.screen?.visibleFrame ?? panel.frame).insetBy(dx: 8, dy: 8)
         rect.origin.x = max(available.minX, min(rect.minX, available.maxX-width))
         rect.origin.y = max(available.minY, min(rect.minY, available.maxY-height))
-        peekPanel.setFrame(rect, display: true)
+        if peekPanel.frame != rect { peekPanel.setFrame(rect, display: true) }
         peekLabel.frame = CGRect(x: 12, y: 12, width: width-24, height: height-24)
         peekPanel.order(.above, relativeTo: panel.windowNumber)
     }
 }
 
 @MainActor
-private final class BubbleEditor: NSWindowController, NSWindowDelegate {
+private final class BubbleEditor: NSWindowController, NSWindowDelegate, NSTextViewDelegate {
+    private var translatedSource = ""
     private let source = NSTextView()
     private let translation = NSTextView()
     private let status = NSTextField(labelWithString: "")
@@ -291,6 +390,7 @@ private final class BubbleEditor: NSWindowController, NSWindowDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         super.init(window: panel)
         panel.delegate = self
+        source.delegate = self; translation.delegate = self
         let content = NSStackView()
         content.orientation = .vertical; content.alignment = .leading; content.spacing = 10
         content.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
@@ -362,7 +462,20 @@ private final class BubbleEditor: NSWindowController, NSWindowDelegate {
         return value
     }
 
+    var draft: (source: String, translation: String) {
+        (source.string, translatedSource == source.string ? translation.string : "")
+    }
+
+    func textDidChange(_ notification: Notification) {
+        if notification.object as? NSTextView === translation { translatedSource = source.string }
+        let mismatch = translatedSource != source.string && !translation.string.isEmpty
+        status.stringValue = mismatch ? "原文已修改，请重新翻译或编辑译文。" : ""
+        status.textColor = .secondaryLabelColor
+    }
+
     func update(_ dialogue: Dialogue) {
+        window?.title = dialogue.isSelection ? "框选翻译" : "编辑气泡"
+        translatedSource = dialogue.original
         source.string = dialogue.original
         translation.string = dialogue.translation
         source.undoManager?.removeAllActions()
@@ -390,22 +503,30 @@ private final class BubbleEditor: NSWindowController, NSWindowDelegate {
         source.isEditable = false; translation.isEditable = false
         switch action {
         case .recognize: status.stringValue = "重新识别…"
-        case .translate: status.stringValue = "翻译中…"
+        case .translate:
+            if source.string != translatedSource { translation.string = ""; translation.undoManager?.removeAllActions() }
+            status.stringValue = "翻译中…"
         case .save, .restoreOriginal: status.stringValue = "保存中…"
         }
         status.textColor = .secondaryLabelColor
     }
 
     func showRecognizedSource(_ text: String, translating: Bool) {
-        source.string = text
-        source.undoManager?.removeAllActions()
+        // A failed translation of a changed reading must not leave the old
+        // translation paired with a different source when Done is pressed.
+        if text != source.string || text != translatedSource {
+            translation.string = ""; source.string = text
+            translatedSource = text
+            source.undoManager?.removeAllActions()
+            translation.undoManager?.removeAllActions()
+        }
         if translating { status.stringValue = "翻译中…" }
     }
 
-    func finish(error: String?, message: String? = nil) {
+    func finish(error: String?) {
         buttons.forEach { $0.isEnabled = true }
         source.isEditable = true; translation.isEditable = true
-        status.stringValue = error ?? message ?? ""
+        status.stringValue = error ?? ""
         status.toolTip = error
         status.textColor = error == nil ? .secondaryLabelColor : .systemRed
     }
@@ -414,8 +535,41 @@ private final class BubbleEditor: NSWindowController, NSWindowDelegate {
     @objc private func recognize() { onAction?(.recognize) }
     @objc private func retranslate() { onAction?(.translate(source: source.string)) }
     @objc private func restore() { onAction?(.restoreOriginal) }
-    @objc private func save() { onAction?(.save(source: source.string, translation: translation.string)) }
+    @objc private func save() {
+        guard translatedSource == source.string else {
+            finish(error: "原文已修改，请重新翻译或编辑译文。"); return
+        }
+        onAction?(.save(source: source.string, translation: translation.string))
+    }
     @objc private func cancel() { close() }
+}
+
+// Budget the whole burst from the first drawable bubble, never per reply.
+// A later mask can insert a bubble earlier in the order. Never hide an item
+// that was already shown, and never keep a retracted snapshot for playback.
+struct BubbleReveal {
+    private var start: TimeInterval?
+    private var shown = Set<String>()
+    private(set) var hidden = Set<String>()
+
+    mutating func advance(_ ids: [String], at now: TimeInterval) -> TimeInterval? {
+        hidden.removeAll(keepingCapacity: true)
+        guard !ids.isEmpty else { return nil }
+        if start == nil { start = now }
+        let elapsed = max(0, now - (start ?? now))
+        let step = min(0.055, 0.42 / Double(max(1, ids.count - 1)))
+        var next: TimeInterval?
+        for (index, id) in ids.enumerated() {
+            let remaining = Double(index) * step - elapsed
+            if remaining <= 0.0001 || shown.contains(id) {
+                shown.insert(id)
+            } else {
+                hidden.insert(id)
+                if next == nil { next = remaining }
+            }
+        }
+        return next
+    }
 }
 
 @MainActor
@@ -425,22 +579,78 @@ final class TranslationCanvas: NSView {
         case length = "气泡空间不足"
         case background = "未能擦除原文"
         case open = "保留原图"
+        case covered = "被手动框选覆盖"
     }
     struct Item {
+        let location: String
         let rect: CGRect
+        let paintBounds: CGRect
         let mask: NSImage
         let texts: [FittedText]
     }
     struct Bubble {
         let dialogue: Dialogue
         let rect: CGRect
+
+        var canPeek: Bool { dialogue.hasTranslationText }
     }
-    var items: [Item] = []
+    private(set) var items: [Item] = []
+    private var reveal: BubbleReveal?
+    private var revealTimer: Timer?
+    private var revealIDs: [String] = []
+
+    func beginReveal() {
+        finishReveal()
+        reveal = BubbleReveal()
+    }
+
+    func finishReveal() {
+        revealTimer?.invalidate()
+        revealTimer = nil
+        if reveal?.hidden.isEmpty == false { needsDisplay = true }
+        reveal = nil
+        revealIDs.removeAll(keepingCapacity: true)
+    }
+
+    private func advanceReveal() {
+        revealTimer?.invalidate()
+        revealTimer = nil
+        let previous = reveal?.hidden ?? []
+        let delay = reveal?.advance(revealIDs, at: ProcessInfo.processInfo.systemUptime)
+        // Only repaint the newly exposed bounds. The mask and glyphs must
+        // appear in the same frame, never a blank white balloon in between.
+        for item in items where previous.contains(item.location) && reveal?.hidden.contains(item.location) != true {
+            setNeedsDisplay(item.paintBounds)
+        }
+        guard let delay else { return }
+        let fire = Date(timeIntervalSinceNow: max(1.0 / 60, delay))
+        let timer = Timer(fire: fire, interval: 0, repeats: false) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, self.revealTimer === timer else { return }
+                self.advanceReveal()
+            }
+        }
+        revealTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private var selectionCount = 0
+    private var coveredIDs = Set<String>()
     var bubbles: [Bubble] = []
-    var selecting = false { didSet { hoverID = nil; needsDisplay = true; window?.invalidateCursorRects(for: self) } }
+    var selecting = false {
+        didSet {
+            if selecting { finishReveal() }
+            hoverID = nil; anchor = nil; selectionRect = nil
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+    private var anchor: CGPoint?
+    var selectionRect: CGRect? { didSet { needsDisplay = true } }
+    var onRegion: ((Dialogue) -> Void)?
     var selectedID: String? { didSet { needsDisplay = true } }
     private(set) var showOriginal = false { didSet { if oldValue != showOriginal { needsDisplay = true } } }
     var onSelect: ((String) -> Void)?
+    var onDraw: (([String]) -> Void)?
     var onCancel: (() -> Void)?
     private var hoverID: String? { didSet { if oldValue != hoverID { needsDisplay = true } } }
     private var trackingArea: NSTrackingArea?
@@ -457,11 +667,26 @@ final class TranslationCanvas: NSView {
         if sourceImage !== image { cachedItems = [:]; sourceImage = image }
         items = []; omissions = [:]
         translatedDialogues = translation.dialogues
-        rebuildBubbles()
         var activeKeys = Set<String>()
+        var selections = [Item]()
         for dialogue in translation.dialogues {
             // A completely unreadable balloon must keep its original pixels and bounds.
             if dialogue.preserveOriginal == true { continue }
+            if dialogue.isSelection {
+                // Never infer a mask from artwork under a free selection.
+                guard let rect = dialogue.bounds?.rect(in: bounds.size), rect.width > 8, rect.height > 8,
+                      let text = FittedText.make(dialogue.translation, rect: rect.insetBy(dx: 3, dy: 3),
+                                                 maxFontSize: 20, gaps: dialogue.uncertainRanges ?? []) else {
+                    omissions[.length, default: 0] += 1; continue
+                }
+                let mask = NSImage(size: rect.size, flipped: true) { frame in
+                    NSColor.white.withAlphaComponent(0.94).setFill()
+                    NSBezierPath(roundedRect: frame, xRadius: 5, yRadius: 5).fill()
+                    return true
+                }
+                selections.append(Item(location: dialogue.location, rect: rect, paintBounds: rect, mask: mask, texts: [text]))
+                continue
+            }
             guard dialogue.replacementAllowed != false else { omissions[.open, default: 0] += 1; continue }
             guard let imageRect = dialogue.bounds?.rect(in: size),
                   let rect = dialogue.bounds?.rect(in: bounds.size) else { omissions[.bounds, default: 0] += 1; continue }
@@ -482,11 +707,49 @@ final class TranslationCanvas: NSView {
             guard let mask = patch ?? legacyMask.map({ NSImage(cgImage: $0, size: imageRect.size) }) else {
                 omissions[.background, default: 0] += 1; continue
             }
-            let item = Item(rect: rect, mask: mask, texts: texts)
+            // Connected balloons can lay out text beyond the original crop.
+            let paintBounds = regions.reduce(rect) { $0.union($1) }.insetBy(dx: -2, dy: -2)
+            let item = Item(location: dialogue.location, rect: rect, paintBounds: paintBounds, mask: mask, texts: texts)
             items.append(item); cachedItems[key] = item
         }
         cachedItems = cachedItems.filter { activeKeys.contains($0.key) }
+        applySelections(selections)
+        if reveal != nil {
+            let saved = Set(translation.dialogues.filter { $0.userEdited == true }.map(\.location))
+            revealIDs = items.dropLast(selectionCount).map(\.location).filter { !saved.contains($0) }
+            advanceReveal()
+        }
+        rebuildBubbles()
         needsDisplay = true
+    }
+
+    // Keep the underlying translations and patches intact for removal and undo.
+    // Resolve only cards that actually fit, newest first. Small edge overlaps
+    // between neighbours should not hide either translation.
+    private func applySelections(_ selections: [Item]) {
+        selectionCount = 0
+        coveredIDs.removeAll(keepingCapacity: true)
+        guard !selections.isEmpty else { return }
+        var visible = [Item]()
+        func covered(_ item: Item) -> Bool {
+            let a = item.rect
+            return visible.contains { card in
+                let b = card.rect, overlap = a.intersection(b)
+                return !overlap.isEmpty && overlap.width * overlap.height * 2 >= min(a.width * a.height, b.width * b.height)
+            }
+        }
+        for selection in selections.reversed() {
+            if covered(selection) { coveredIDs.insert(selection.location) }
+            else { visible.append(selection) }
+        }
+        items.removeAll { item in
+            guard covered(item) else { return false }
+            coveredIDs.insert(item.location)
+            return true
+        }
+        selectionCount = visible.count
+        items.append(contentsOf: visible.reversed())
+        if !coveredIDs.isEmpty { omissions[.covered] = coveredIDs.count }
     }
     func setCorrectionCandidates(_ dialogues: [Dialogue]) {
         let unchanged = dialogues.count == correctionCandidates.count && zip(dialogues, correctionCandidates).allSatisfy {
@@ -502,7 +765,8 @@ final class TranslationCanvas: NSView {
         let translated = Set(translatedDialogues.map(\.location))
         let dialogues = translatedDialogues + correctionCandidates.filter { !translated.contains($0.location) }
         bubbles = dialogues.compactMap { dialogue in
-            dialogue.bounds?.rect(in: bounds.size).map { Bubble(dialogue: dialogue, rect: $0) }
+            guard !coveredIDs.contains(dialogue.location) else { return nil }
+            return dialogue.bounds?.rect(in: bounds.size).map { Bubble(dialogue: dialogue, rect: $0) }
         }
     }
     override var acceptsFirstResponder: Bool { selecting }
@@ -519,36 +783,94 @@ final class TranslationCanvas: NSView {
         super.updateTrackingAreas()
     }
     private func bubble(at point: CGPoint) -> Bubble? {
-        bubbles.filter { $0.rect.insetBy(dx: -4, dy: -4).contains(point) }
-            .min { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }
+        // Match the drawing order, including a large hand-drawn card over a
+        // smaller OCR candidate. Hit slop must never steal a real interior hit.
+        func topmost(padding: CGFloat) -> Bubble? {
+            var nearest: Bubble?
+            for bubble in bubbles.reversed() where bubble.rect.insetBy(dx: -padding, dy: -padding).contains(point) {
+                // Empty regions can still be corrected, but offer nothing to read on hover.
+                guard selecting || bubble.canPeek else { continue }
+                if bubble.dialogue.isSelection { return bubble }
+                if let best = nearest, best.rect.width * best.rect.height <= bubble.rect.width * bubble.rect.height { continue }
+                nearest = bubble
+            }
+            return nearest
+        }
+        return topmost(padding: 0) ?? topmost(padding: 4)
     }
     func dialogue(at point: CGPoint) -> Dialogue? { bubble(at: point)?.dialogue }
     override func mouseMoved(with event: NSEvent) {
         if selecting { hoverID = bubble(at: convert(event.locationInWindow, from: nil))?.dialogue.location }
     }
     override func mouseExited(with event: NSEvent) { hoverID = nil }
-    override func mouseDown(with event: NSEvent) {
-        guard selecting else { return }
-        if let bubble = bubble(at: convert(event.locationInWindow, from: nil)) { onSelect?(bubble.dialogue.location) }
-        else { onCancel?() }
+    func cancelDrag() {
+        hoverID = nil
+        if anchor != nil { anchor = nil; selectionRect = nil }
     }
-    override func rightMouseDown(with event: NSEvent) { mouseDown(with: event) }
+    override func mouseDown(with event: NSEvent) {
+        guard selecting, selectedID == nil else { return }
+        anchor = convert(event.locationInWindow, from: nil)
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard selecting, let anchor else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let rect = CGRect(x: min(anchor.x, point.x), y: min(anchor.y, point.y),
+                          width: abs(point.x-anchor.x), height: abs(point.y-anchor.y)).intersection(bounds)
+        if !rect.isNull { selectionRect = rect }
+    }
+    override func mouseUp(with event: NSEvent) {
+        guard selecting, let start = anchor else { return }
+        anchor = nil; selectionRect = nil
+        let end = convert(event.locationInWindow, from: nil)
+        if let value = BubbleCorrection.selection(from: start, to: end, in: bounds.size) {
+            onRegion?(value)
+        } else if max(abs(end.x-start.x), abs(end.y-start.y)) < 8 {
+            if let bubble = bubble(at: start) { onSelect?(bubble.dialogue.location) }
+            else { onCancel?() }
+        }
+    }
+    override func rightMouseDown(with event: NSEvent) { if selecting { onCancel?() } }
     override func cancelOperation(_ sender: Any?) { onCancel?() }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { onCancel?() } else { super.keyDown(with: event) }
     }
-    func updateModifierFlags(_ flags: NSEvent.ModifierFlags) { showOriginal = flags.contains(.option) }
+    func updateModifierFlags(_ flags: NSEvent.ModifierFlags) {
+        showOriginal = flags.contains(.option)
+        if showOriginal { finishReveal() }
+    }
     override func flagsChanged(with event: NSEvent) { updateModifierFlags(event.modifierFlags) }
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.setFill(); dirtyRect.fill(using: .copy)
-        if !showOriginal {
-            for item in items {
+        if !showOriginal && selectionRect == nil {
+            let hidden = reveal?.hidden ?? []
+            let automatic = items.dropLast(selectionCount).filter {
+                !hidden.contains($0.location) && dirtyRect.intersects($0.paintBounds)
+            }
+            let cards = items.suffix(selectionCount).filter { dirtyRect.intersects($0.paintBounds) }
+            for item in automatic {
                 item.mask.draw(in: item.rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             }
             // Erasure patches may overlap, but must never erase an already drawn translation.
-            for item in items { for text in item.texts { text.draw() } }
+            for item in automatic { for text in item.texts { text.draw() } }
+            for card in cards {
+                // Replace underlying glyphs at the edge, retaining translucency over the original page.
+                card.mask.draw(in: card.rect, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
+                for text in card.texts { text.draw() }
+            }
+            if !items.isEmpty, NSGraphicsContext.current != nil {
+                onDraw?((automatic + cards).filter { !$0.texts.isEmpty }.map(\.location))
+            }
         }
         if selecting {
+            // Make even fully transparent, undetected pages accept mouse drags.
+            NSColor.black.withAlphaComponent(0.015).setFill(); dirtyRect.fill()
+            if let rect = selectionRect {
+                let path = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
+                NSColor.controlAccentColor.withAlphaComponent(0.12).setFill(); path.fill()
+                NSColor.white.setStroke(); path.lineWidth = 3; path.stroke()
+                NSColor.controlAccentColor.setStroke(); path.lineWidth = 1.5; path.stroke()
+                return
+            }
             for bubble in bubbles {
                 let active = bubble.dialogue.location == selectedID || bubble.dialogue.location == hoverID
                 let path = NSBezierPath(roundedRect: bubble.rect.insetBy(dx: -3, dy: -3), xRadius: 5, yRadius: 5)

@@ -1,6 +1,54 @@
 import AppKit
 import CoreGraphics
 
+// A burst of deltas can finish before AppKit draws even one frame. Keep
+// the latest complete snapshot per job, with at most one pending UI update.
+final class PendingPagePreview: @unchecked Sendable {
+    typealias Snapshot = (PageTranslation, PageTimings, OCRReview)
+    private let lock = NSLock()
+    private var latest: Snapshot?
+    func offer(_ value: Snapshot) -> Bool {
+        lock.withLock {
+            let enqueue = latest == nil
+            latest = value
+            return enqueue
+        }
+    }
+    func take() -> Snapshot? {
+        lock.withLock {
+            defer { latest = nil }
+            return latest
+        }
+    }
+}
+
+enum PageAction {
+    case read, retryMissing, retranslate, rerecognize
+
+    static func manual(for entry: PageResult?) -> Self {
+        guard let entry else { return .retranslate }
+        if entry.review == .unavailable { return .rerecognize }
+        if entry.translation.untranslatedCount > 0 { return .retryMissing }
+        return (entry.translation.ocrSkippedCount ?? 0) > 0 ? .rerecognize : .retranslate
+    }
+
+    var forceTranslation: Bool { self == .retranslate || self == .rerecognize }
+
+    // A retry belongs to the revision the reader sees, even if an older
+    // complete translation of the same pixels is still in the two-page cache.
+    func resolve(for key: PageKey, shown: PageResult?, previous: PageResult?) -> (cached: PageResult?, confirmed: PageResult?) {
+        let partial = shown.flatMap { entry in
+            entry.pageDigest == key.digest && entry.options.readingScope == key.options.readingScope
+                && entry.state == .interrupted && entry.recognition != nil ? entry : nil
+        }
+        switch self {
+        case .read: return partial.map { (nil, $0) } ?? (previous, previous)
+        case .retryMissing: return (nil, partial)
+        case .retranslate, .rerecognize: return (nil, partial ?? previous)
+        }
+    }
+}
+
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation {
     private var window: NSWindow!
@@ -20,6 +68,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var modelOptionsExpanded = false
     private var workProfiles: WorkProfileStore?
     private var activeWorkID = ""
+    private var activeDocument: String?
     private var activeGuidance = ""
     private var activeTerms: [WorkTerm] = []
     private var workPanel: WorkSettingsPanel?
@@ -55,16 +104,32 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var probeTracker = PageTracker()
     private var lastProbeDigest: String?
     private var lastPoll = 0.0
+    private var lastPageChange = 0.0
+    private var lastBackgroundCheck = 0.0
+    private var awaitingActivationUntil = 0.0
     private var changeBegan: Date?
     private var settlingProbe: Task<Void, Never>?
-    private var didConfirmCandidate = false
+    private var confirmationAttempts = 0
     private var probeCaptures = 0
     private var fullCaptures = 0
     private var latestPage: CapturedPage?
     private var shownEntry: PageResult?
     private var runner: CommandRunner?
+    private var nextPage: (runner: CommandRunner, release: () -> Void)?
     private var requestID: UUID?
-    private var captureBusy = false
+    private var requestConfirmed: PageResult?
+    // A shortcut can arrive during the periodic screenshot. Remember only
+    // this exact revision and discard the intent if the page has turned.
+    private var pendingEdit: (epoch: Int, entry: String)?
+    private var captureBusy = false {
+        didSet {
+            guard !captureBusy, let intent = pendingEdit else { return }
+            pendingEdit = nil
+            guard intent.epoch == operationEpoch, shownEntry?.id == intent.entry,
+                  !probeTracker.isSettling, !tracker.isSettling else { return }
+            editBubble()
+        }
+    }
     private var startTime: Date?
     private var refreshingModels = false
     private var modelError: String?
@@ -102,22 +167,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             self.isCorrectingBubble = editing
             if editing {
                 self.settlingProbe?.cancel(); self.settlingProbe = nil
-                self.setStatus("点选要修正的气泡")
+                self.setStatus("点选气泡或拖框翻译 · Esc 退出")
             } else {
                 self.correctionRunner?.cancel(); self.correctionRunner = nil; self.correctionID = nil
-                self.settlingProbe?.cancel(); self.settlingProbe = nil; self.didConfirmCandidate = false
-                self.probeTracker.reset(); self.lastProbeDigest = nil
+                self.resetProbeTracking()
                 // Revalidate the underlying reader before showing any edited
                 // snapshot: the user may have scrolled while the editor was open.
                 self.overlay.hide()
-                if self.shownEntry != nil { self.setStatus("正在检查新页面…"); self.showReader() }
+                if self.shownEntry != nil {
+                    self.setStatus("正在检查新页面…")
+                    if NSApp.isActive { self.showReader() }
+                }
             }
         }
         do {
             let support = try AppStorage.directory()
             workProfiles = try WorkProfileStore(directory: support)
             corrections = try CorrectionStore(root: support)
-            google = GoogleTranslationClient(concurrency: 6)
+            google = GoogleTranslationClient()
             ocr = try LocalOCR(support: support, resources: Bundle.main.resourceURL!)
             if let ocr {
                 DispatchQueue.global(qos: .utility).async { try? ocr.prepare() }
@@ -126,7 +193,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 let workspace = support.appendingPathComponent("Jobs")
                 let resources = Bundle.main.resourceURL!
                 client = try CodexClient(resources: resources, workspace: workspace)
-                if options.provider == .codex { prepareCodex() }
             } catch { modelError = error.localizedDescription }
             if let data = defaults.data(forKey: "modelCatalog"),
                let saved = try? JSONDecoder().decode([ModelInfo].self, from: data), !saved.isEmpty {
@@ -135,7 +201,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             if models.isEmpty, options.provider == .codex { refreshModels() }
             let refresh = Timer(fire: Date(timeIntervalSinceNow: models.isEmpty ? 24 * 60 * 60 : 5),
                                 interval: 24 * 60 * 60, repeats: true) { [weak self] _ in
-                Task { @MainActor in if self?.options.provider == .codex { self?.refreshModels() } }
+                Task { @MainActor in
+                    guard let self, self.options.provider == .codex else { return }
+                    // Listing models shares the translation connection. Keep
+                    // a scheduled refresh off the first page's critical path.
+                    if !self.models.isEmpty && (self.readingEnabled || self.runner != nil) {
+                        self.modelTimer?.fireDate = Date(timeIntervalSinceNow: 60)
+                    } else { self.refreshModels() }
+                }
             }
             modelTimer = refresh; RunLoop.main.add(refresh, forMode: .common)
         } catch { setStatus(error.localizedDescription, error: true) }
@@ -150,6 +223,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         updateProviderUI(); showSettings(); refreshSources()
         if !OCRInstallation.isReady { setStatus("先安装本地识字组件"); showServices() }
+        if workProfiles != nil, corrections != nil, ocr != nil { AppUpdater.confirmLaunch() }
     }
 
     func renderPanel(to destination: URL, dark: Bool = false, provider: TranslationProvider? = nil) throws {
@@ -207,7 +281,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let reading = NSMenu(title: "阅读"); readingItem.submenu = reading
         reading.addItem(withTitle: "重新翻译", action: #selector(retranslate), keyEquivalent: "").target = self
         reading.addItem(withTitle: "重新识字", action: #selector(rerecognize), keyEquivalent: "").target = self
-        let correct = reading.addItem(withTitle: "编辑气泡…", action: #selector(editBubble), keyEquivalent: "e")
+        let correct = reading.addItem(withTitle: "编辑气泡或框选翻译…", action: #selector(editBubble), keyEquivalent: "e")
         correct.target = self; correct.keyEquivalentModifierMask = [.control, .option]
         reading.addItem(.separator())
         reading.addItem(withTitle: "复制译文", action: #selector(copyTranslation), keyEquivalent: "").target = self
@@ -230,12 +304,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
     private func rebuildSourceActions(_ menu: NSMenu) {
         menu.removeAllItems()
-        if (shownEntry?.translation.untranslatedCount ?? 0) > 0 {
+        switch PageAction.manual(for: shownEntry) {
+        case .retryMissing:
             menu.addItem(withTitle: "补译本页", action: #selector(translateCurrent), keyEquivalent: "").target = self
-        } else {
+        case .rerecognize:
+            menu.addItem(withTitle: "重新识字", action: #selector(rerecognize), keyEquivalent: "").target = self
+        default:
             menu.addItem(withTitle: "重新翻译", action: #selector(retranslate), keyEquivalent: "").target = self
         }
-        menu.addItem(withTitle: "编辑气泡…", action: #selector(editBubble), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "编辑气泡或框选翻译…", action: #selector(editBubble), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "复制本页译文", action: #selector(copyTranslation), keyEquivalent: "").target = self
         menu.addItem(withTitle: "作品设置…", action: #selector(showWorkSettings), keyEquivalent: "").target = self
         if options.provider == .codex {
             menu.addItem(.separator())
@@ -245,7 +323,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             let early = menu.addItem(withTitle: "分批翻译", action: #selector(toggleEarlyTranslation), keyEquivalent: "")
             early.target = self
             early.state = earlyTranslation ? .on : .off
-            early.toolTip = "文字较多时，先翻译开头的气泡。"
+            early.toolTip = "密集页先翻译开头的气泡，通常会多用一次请求。"
+            let reveal = menu.addItem(withTitle: "逐个显示气泡", action: #selector(toggleBubbleReveal), keyEquivalent: "")
+            reveal.target = self
+            reveal.state = revealBubbles ? .on : .off
+            reveal.toolTip = "同时收到多句译文时，按阅读顺序快速显示，不增加请求次数。"
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "设置…", action: #selector(showServices), keyEquivalent: "").target = self
@@ -322,7 +404,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         ])
         add(fieldGroup)
         overlayButton = NSButton(checkboxWithTitle: "显示译文", target: self, action: #selector(toggleOverlay))
-        overlayButton.toolTip = "按住 ⌥ 查看原图；按住 ⌃⇧ 查看指向处译文；⌃⌥E 编辑气泡，⌃⌥Z 撤销。"
+        overlayButton.toolTip = "按住 ⌥ 查看原图；按住 ⌃⇧ 查看指向处译文；⌃⌥E 编辑气泡或框选翻译，⌃⌥Z 撤销。"
         for toggle in [overlayButton!] {
             toggle.font = .systemFont(ofSize: 11); toggle.controlSize = .small
             toggle.heightAnchor.constraint(equalToConstant: 24).isActive = true
@@ -406,6 +488,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     @objc private func toggleFast() {
         guard options.provider == .codex else { return }
         defaults.set(!options.fast, forKey: CodexSpeed.key)
+        discardNextPage()
+        if readingEnabled { prepareCodex() }
     }
     private var translationAvailable: Bool {
         options.provider == .google ? google != nil : client != nil && models.contains(where: { $0.slug == options.model })
@@ -420,12 +504,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         updateStatus()
     }
     @objc private func toggleModelOptions() { modelOptionsExpanded.toggle(); updateProviderUI() }
+    // Reserve one empty, single-use CLI thread while the reader is looking
+    // at the current page. No capture, dialogue or model turn is involved.
     private func prepareCodex() {
-        guard let client else { return }
-        DispatchQueue.global(qos: .utility).async { try? client.prepare() }
+        guard nextPage == nil, runner == nil, options.provider == .codex,
+              translationAvailable, let client else { return }
+        let pending = CommandRunner()
+        nextPage = (pending, client.preparePage(options: options, runner: pending))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self, weak pending] in
+            guard let self, let pending, self.nextPage?.runner === pending else { return }
+            self.discardNextPage()
+        }
+    }
+
+    private func discardNextPage() {
+        nextPage?.runner.cancel()
+        nextPage?.release()
+        nextPage = nil
     }
 
     @objc private func providerChanged() {
+        discardNextPage()
         defaults.set(options.provider.rawValue, forKey: "translationProvider")
         operationEpoch += 1; cancelTranslation(); resetTracking(); shownEntry = nil; overlay.hide()
         detailLabel.stringValue = ""
@@ -466,7 +565,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 self.refreshingModels = false
                 switch result {
                 case .success(let models):
+                    let firstCatalog = self.models.isEmpty
                     self.applyModels(models)
+                    if firstCatalog, self.capture.source != nil { self.prepareCodex() }
                     if !models.isEmpty, let data = try? JSONEncoder().encode(models) {
                         self.defaults.set(data, forKey: "modelCatalog")
                     }
@@ -505,6 +606,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if effortBox.indexOfSelectedItem < 0 { effortBox.selectItem(at: 0) }
     }
     @objc private func optionsChanged() {
+        discardNextPage()
         operationEpoch += 1; updateEfforts()
         defaults.set(modelBox.titleOfSelectedItem, forKey: "selectedModel"); defaults.set(effortBox.titleOfSelectedItem, forKey: "effort")
         cancelTranslation(); resetTracking(); overlay.hide()
@@ -518,13 +620,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if item.action == #selector(redoCorrection) { return capture.isReading && runner == nil && correctionRunner == nil && correctionHistory.canRedo && correctionHistory.page == latestPage?.digest }
         if item.action == #selector(showWorkSettings) { return workProfiles?.profiles.isEmpty == false }
         if item.action == #selector(editBubble) {
-            return capture.isReading && runner == nil && !captureBusy && correctionRunner == nil && shownEntry != nil && latestPage != nil
+            return capture.isReading && runner == nil && correctionRunner == nil && shownEntry != nil && latestPage != nil
         }
         if item.action == #selector(translateCurrent) || item.action == #selector(retranslate) || item.action == #selector(rerecognize) {
             return runner == nil && !captureBusy && !isCorrectingBubble && capture.source != nil && translationAvailable
         }
         if item.action == #selector(stopClicked) { return runner != nil || readingEnabled }
-        if item.action == #selector(copyTranslation) { return shownEntry != nil }
+        if item.action == #selector(copyTranslation) { return shownEntry?.translation.dialogues.contains(where: \.hasTranslationText) == true }
         if item.action == #selector(showReader) { return capture.source != nil }
         return true
     }
@@ -597,6 +699,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     @objc private func connectReader() {
         stopWork(); let epoch = operationEpoch
         guard capture.source != nil else { setStatus("选择软件"); return }
+        // Source selection invalidates pending work. Reserve the first page
+        // only after that reset, in parallel with discovering the window.
+        prepareCodex()
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -613,24 +718,49 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         defaults.set(app.identity, forKey: "captureApplication")
         connectReader()
     }
+    private var revealBubbles: Bool { defaults.object(forKey: "progressiveBubbles") as? Bool ?? true }
+    @objc private func toggleBubbleReveal() {
+        defaults.set(!revealBubbles, forKey: "progressiveBubbles")
+        if !revealBubbles { overlay.finishReveal() }
+    }
+
     private var earlyTranslation: Bool { defaults.bool(forKey: "earlyTranslation") }
     @objc private func toggleEarlyTranslation() { defaults.set(!earlyTranslation, forKey: "earlyTranslation") }
-    @objc private func translateCurrent() { captureAndTranslate(force: false) }
-    @objc private func retranslate() { captureAndTranslate(force: true) }
-    @objc private func rerecognize() { captureAndTranslate(force: true, refreshOCR: true) }
-    private func captureAndTranslate(force: Bool, refreshOCR: Bool = false) {
+    @objc private func translateCurrent() { captureAndTranslate(.retryMissing) }
+    @objc private func retranslate() { captureAndTranslate(.retranslate) }
+    @objc private func rerecognize() { captureAndTranslate(.rerecognize) }
+    private func captureAndTranslate(_ action: PageAction) {
         guard !captureBusy, runner == nil, ensureCaptureAccess() else { return }
-        window?.makeFirstResponder(nil); capture.beginReading(); captureBusy = true
+        window?.makeFirstResponder(nil)
+        if action != .retryMissing || !capture.isReading { capture.beginReading() }
+        captureBusy = true
         let epoch = operationEpoch, began = Date(); setStatus("正在读取页面…")
         Task { [weak self] in
             guard let self else { return }
             defer { self.captureBusy = false }
             do {
-                let page = try await self.capture.capture()
+                let captured = try await self.capture.capture()
                 guard self.operationEpoch == epoch else { return }
-                self.prepareWork(for: page, force: force)
-                self.tracker.adopt(page); self.latestPage = page; self.updateOverlay()
-                self.submit(page, force: force, refreshOCR: refreshOCR, captureBegan: began); self.showReader()
+                self.resetProbeTracking()
+                self.fullCaptures += 1
+                let page = self.tracker.matchingCapture(captured)
+                if self.latestPage?.digest != page.digest { self.overlay.hide() }
+                if action == .retryMissing, self.shownEntry?.pageDigest != page.digest {
+                    throw AppError.message("页面已改变，请回到要补译的那一页。")
+                }
+                // Manual capture bypasses automatic settling. Pair it with
+                // fresh evidence from the same window before reusing it.
+                let probe = try await self.capture.capture(maxDimension: 640, expectedWindow: self.capture.selectedID)
+                self.probeCaptures += 1
+                guard self.operationEpoch == epoch else { return }
+                guard captured.matchesProbe(probe) else {
+                    self.overlay.hide()
+                    throw AppError.message("页面正在变化，请稍后重试。")
+                }
+                self.prepareWork(for: page, force: action.forceTranslation)
+                self.adoptManualPage(page, probe: probe)
+                self.updateOverlay()
+                self.submit(page, action: action, captureBegan: began); self.showReader()
             } catch {
                 guard self.operationEpoch == epoch else { return }
                 if !self.readingEnabled { self.capture.endReading(); self.overlay.hide() }
@@ -638,6 +768,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             }
         }
     }
+    private func adoptManualPage(_ page: CapturedPage, probe: CapturedPage) {
+        resetProbeTracking()
+        if latestPage?.digest != page.digest {
+            shownEntry = nil; correctionCandidates = nil; overlay.hide()
+        }
+        tracker.adoptFullPage(page); latestPage = page
+        probeTracker.adopt(probe); lastProbeDigest = probe.digest; lastReaderProbe = probe
+    }
+
     @objc private func toggleAuto() {
         if readingEnabled {
             guard capture.source != nil, translationAvailable else {
@@ -645,6 +784,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             }
             guard ensureCaptureAccess() else { stopWork(); return }
             window?.makeFirstResponder(nil); capture.beginReading(); resetTracking(); setStatus("自动翻译已开启")
+            prepareCodex()
+            // Activation is asynchronous. Retry on the next timer tick if
+            // the menu bar still has focus when the first poll runs.
+            awaitingActivationUntil = ProcessInfo.processInfo.systemUptime + 0.4
             showReader(); Task { await poll() }
         } else { stopWork(); setStatus("已暂停") }
     }
@@ -663,8 +806,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 guard let self, self.capture.isReading, !self.captureBusy, self.settlingProbe == nil else { return }
                 if self.readingEnabled {
                     // Only query elapsed time. No event taps, key codes or mouse positions.
-                    let elapsed = ProcessInfo.processInfo.systemUptime - self.lastPoll
-                    if elapsed < 0.38 && !([CGEventType.keyDown, .leftMouseUp, .scrollWheel].contains {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let elapsed = now - self.lastPoll
+                    // Stay responsive during fast reading and scripted page
+                    // advances. Back off once the user settles on a page.
+                    let cadence = now - self.lastPageChange < 3 ? 0.23 : 0.60
+                    if now >= self.awaitingActivationUntil, elapsed < cadence && !([CGEventType.keyDown, .leftMouseUp, .scrollWheel].contains {
                         if $0 == .scrollWheel && elapsed < 0.15 { return false }
                         return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < elapsed
                     }) { return }
@@ -684,7 +831,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     "foreground": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "", "overlay": overlay.diagnosticState,
                     "page": latestPage?.digest ?? "", "request": requestDigest ?? "", "settling": tracker.isSettling,
                     "viewport": latestPage.map { NSStringFromRect($0.contentRect) } ?? "",
-                    "timings": shownEntry?.timings?.diagnosticState ?? [:],
+                    "timings": shownEntry?.diagnosticTimings ?? [:],
                     "ocrReview": shownEntry?.review.rawValue ?? "",
                     "captures": ["probe": probeCaptures, "full": fullCaptures]]
                 if let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) {
@@ -699,21 +846,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         guard source.application?.isTerminated == false else { stopWork(); overlay.hide(); refreshApplications(); setStatus("阅读软件已关闭"); return }
         let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
         guard foreground == source.processID else {
+            // Time spent outside the reader is not part of the next capture.
+            changeBegan = nil
             // Opening our own panel must not interrupt a translation already
             // requested. Other applications suspend reading without taking screenshots.
             if foreground != ProcessInfo.processInfo.processIdentifier {
-                if let digest = requestDigest { tracker.release(digest); cancelTranslation() }
+                suspendTranslation()
                 if readingEnabled { setStatus("保留译文 · 等待继续阅读") }
             }
             await validateRetainedPage()
             return
         }
+        awaitingActivationUntil = 0; lastBackgroundCheck = 0
         guard let visibleWindow = ReaderCapture.visibleWindowID(processID: source.processID) else {
             suspendReading("等待阅读窗口…")
             return
         }
         if let scope = capture.readingScope, scope.windowID != visibleWindow {
-            if let digest = requestDigest { tracker.release(digest); cancelTranslation() }
+            changeBegan = nil
+            suspendTranslation()
             if readingEnabled { setStatus("保留译文 · 等待继续阅读") }
             await validateRetainedPage(); return
         }
@@ -733,11 +884,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 if runner == nil, readingEnabled { setStatus("正在检查新页面…") }
                 // Confirm a page turn promptly, without increasing the idle
                 // screenshot rate or continuously chasing an animation.
-                if !didConfirmCandidate {
-                    didConfirmCandidate = true
+                if confirmationAttempts < 3 {
+                    confirmationAttempts += 1
                     settlingProbe?.cancel()
                     settlingProbe = Task { @MainActor [weak self] in
-                        do { try await Task.sleep(nanoseconds: 90_000_000) }
+                        do { try await Task.sleep(nanoseconds: 55_000_000) }
                         catch { return }
                         guard let self, self.operationEpoch == epoch else { return }
                         self.settlingProbe = nil
@@ -746,14 +897,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 }
                 return
             }
-            settlingProbe?.cancel(); settlingProbe = nil; didConfirmCandidate = false
+            settlingProbe?.cancel(); settlingProbe = nil; confirmationAttempts = 0
             let began = changeBegan ?? sampleBegan
             changeBegan = nil
-            if lastProbeDigest == probe.digest {
+            if lastProbeDigest == probe.digest && (workProfiles == nil || activeDocument == capture.contextKey) {
                 updateOverlay()
                 if runner == nil, ["正在检查新页面…", "等待阅读窗口…", "等待原阅读窗口…", "等待原阅读页面…", "保留译文 · 等待继续阅读"].contains(statusText), let entry = shownEntry { show(entry, cached: true) }
                 if readingEnabled, runner == nil, tracker.needsSubmission, let page = tracker.current {
-                    submit(page, force: false)
+                    submit(page)
                 }
                 return
             }
@@ -764,10 +915,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             lastProbeDigest = probe.digest
             let page: CapturedPage
             if let current = tracker.current, captured.hasSameContent(as: current) { page = current }
-            else { tracker.adopt(captured); page = captured }
+            else { page = tracker.matchingCapture(captured); tracker.adoptFullPage(page) }
             let previous = latestPage
             if runner != nil, requestDigest != page.digest { cancelTranslation() }
             if previous?.digest != page.digest {
+                lastPageChange = ProcessInfo.processInfo.systemUptime
                 shownEntry = nil; overlay.hide(); detailLabel.stringValue = ""
                 if readingEnabled { setStatus("正在检查新页面…") }
             }
@@ -779,7 +931,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 setStatus(failure.message, error: true)
             }
             guard readingEnabled, runner == nil, tracker.needsSubmission else { return }
-            cancelTranslation(); submit(page, force: false, captureBegan: began)
+            cancelTranslation(); submit(page, captureBegan: began)
         } catch is ReadingScopeError { suspendReading("等待原阅读页面…") }
         catch is CancellationError { overlay.hide() }
         catch {
@@ -792,26 +944,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
     private func suspendReading(_ message: String) {
         changeBegan = nil
-        settlingProbe?.cancel(); settlingProbe = nil; didConfirmCandidate = false
+        settlingProbe?.cancel(); settlingProbe = nil; confirmationAttempts = 0
         overlay.hide()
-        if let digest = requestDigest { tracker.release(digest); cancelTranslation() }
+        suspendTranslation()
         if readingEnabled { setStatus(message) }
     }
     private func validateRetainedPage() async {
-        guard !captureBusy, overlay.isRetained, let target = capture.selectedID, ReaderCapture.isOnScreen(windowID: target),
+        guard !captureBusy, overlay.isRetained, let target = capture.selectedID,
               let page = latestPage, shownEntry?.pageDigest == page.digest else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let scroll = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .scrollWheel)
+        guard now - lastBackgroundCheck >= (scroll < 0.5 ? 0.16 : 1.6) else { return }
+        lastBackgroundCheck = now
+        guard ReaderCapture.isOnScreen(windowID: target) else { return }
         captureBusy = true; let epoch = operationEpoch
         defer { captureBusy = false }
         do {
             let regions = shownEntry?.translation.dialogues.compactMap(\.bounds) ?? []
             if let reference = lastReaderProbe {
-                let current = try await capture.capture(maxDimension: 640, retainedWindow: capture.selectedID)
+                let current = try await capture.capture(maxDimension: 640, retainedWindow: target)
+                probeCaptures += 1
                 guard operationEpoch == epoch else { return }
                 let unchanged = regions.isEmpty ? current.hasSameContent(as: reference)
                     : current.hasSameTextRegions(as: reference, regions: regions)
                 if !unchanged { overlay.hide() } else { updateOverlay() }
             } else {
-                let current = try await capture.capture(retainedWindow: capture.selectedID)
+                let current = try await capture.capture(retainedWindow: target)
+                fullCaptures += 1
                 guard operationEpoch == epoch else { return }
                 if !current.hasSameContent(as: page) { overlay.hide() } else { updateOverlay() }
             }
@@ -822,14 +981,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func prepareWork(for page: CapturedPage, force: Bool = false) {
         correctionHistory.select(page.digest)
-        if force || latestPage?.digest != page.digest || activeWorkID.isEmpty {
+        if force || latestPage?.digest != page.digest || activeWorkID.isEmpty || activeDocument != capture.contextKey {
             do {
                 if let profile = try workProfiles?.resolve(context: capture.contextKey,
                                                            title: capture.windowTitle.isEmpty ? "未命名作品" : capture.windowTitle) {
-                    if activeWorkID != profile.id { correctionHistory = CorrectionHistory(); correctionHistory.select(page.digest) }
+                    if activeWorkID != profile.id {
+                        // The same pixels in another work need its own translation
+                        // and glossary, even if the tracker reused the capture.
+                        if runner != nil { cancelTranslation() }
+                        tracker.release(page.digest)
+                        pageFailure = nil; detailLabel.stringValue = ""
+                        shownEntry = nil; correctionCandidates = nil; overlay.hide()
+                        correctionHistory = CorrectionHistory()
+                        correctionHistory.select(page.digest)
+                    }
+                    activeDocument = capture.contextKey
                     activeWorkID = profile.id; activeGuidance = profile.style; activeTerms = profile.terms
                 }
-            } catch { setStatus("作品设置未保存：" + error.localizedDescription, error: true) }
+            } catch {
+                activeDocument = nil; activeWorkID = ""; activeGuidance = ""; activeTerms = []
+                shownEntry = nil; correctionCandidates = nil; overlay.hide()
+                correctionHistory = CorrectionHistory()
+                setStatus("作品设置未保存：" + error.localizedDescription, error: true)
+            }
         }
     }
 
@@ -843,7 +1017,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let controller = WorkSettingsPanel(profile: profile, profiles: store.profiles, showsStyle: options.provider == .codex)
         controller.onSave = { [weak self] value in
             try store.save(value, context: context)
-            self?.setStatus("作品设置已保存，后续翻译生效")
+            guard let self else { return }
+            if context == self.capture.contextKey || self.activeWorkID == value.id {
+                self.discardNextPage()
+                self.operationEpoch += 1
+                self.cancelTranslation(); self.resetTracking()
+                self.shownEntry = nil; self.correctionCandidates = nil; self.overlay.hide()
+                self.activeDocument = self.capture.contextKey
+                self.activeWorkID = value.id; self.activeTerms = value.terms; self.activeGuidance = value.style
+            }
+            self.setStatus("作品设置已保存，后续翻译生效")
         }
         workPanel = controller; popover.performClose(nil)
         controller.showWindow(nil); NSApp.activate(ignoringOtherApps: true)
@@ -880,7 +1063,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
               let entry = shownEntry, entry.options == options, entry.textOnly != true,
               let page = latestPage, page.digest == entry.pageDigest,
               let target = capture.selectedID, let source = capture.source else { overlay.hide(); return }
-        overlay.show(entry, page: page, windowID: target, processID: source.processID, topInset: capture.topInset)
+        overlay.show(entry, page: page, windowID: target, processID: source.processID, topInset: capture.topInset,
+                     progressive: entry.options.provider == .codex && entry.state == .translating && revealBubbles)
         if correctionCandidates?.digest == page.digest {
             overlay.setCorrectionCandidates(correctionCandidates?.dialogues ?? [])
         }
@@ -889,10 +1073,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func prepareOverlayIfNeeded(_ entry: PageResult) {
         guard capture.isReading, entry.state == .complete, overlayButton.state == .on, entry.textOnly == true, entry.options == options,
               let page = latestPage, page.digest == entry.pageDigest else { return }
-        submit(page, force: false)
+        submit(page)
     }
 
-    private func submit(_ page: CapturedPage, force: Bool, refreshOCR: Bool = false, editOnReady: Bool = false,
+    private func submit(_ page: CapturedPage, action: PageAction = .read, editOnReady: Bool = false,
                         captureBegan: Date? = nil) {
         guard capture.isReading, runner == nil else { return }
         guard let ocr else { setStatus("翻译组件尚未就绪", error: true); return }
@@ -904,34 +1088,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if selected.provider == .codex {
             defaults.set(selected.model, forKey: "selectedModel"); defaults.set(selected.effort, forKey: "effort")
         }
+        let key = PageKey(digest: page.digest, options: selected)
+        correctionHistory.select(key)
+        let (cached, confirmed) = action.resolve(for: key, shown: shownEntry, previous: recentPages.lookup(key))
+        if action == .retryMissing, confirmed == nil {
+            setStatus("页面或翻译设置已改变，请重新翻译。", error: true)
+            return
+        }
         pageFailure = nil
         tracker.markSubmitted(page.digest)
-        let key = PageKey(digest: page.digest, options: selected)
-        let previous = recentPages.lookup(key)
-        let confirmed = shownEntry.flatMap { entry in
-            entry.pageDigest == page.digest && entry.options.readingScope == selected.readingScope
-                && entry.state == .interrupted && entry.recognition != nil ? entry : nil
-        } ?? previous
-        let allowOpening = selected.provider == .codex && earlyTranslation && !force && confirmed == nil
-        let detectionScope = capture.detectionScope
-        if !force, let previous {
-            if let recognized = previous.recognition { setCorrectionCandidates(recognized, digest: page.digest) }
-            show(previous, cached: true)
-            if !makePatches || previous.textOnly != true {
+        let allowOpening = selected.provider == .codex && earlyTranslation && action == .read && confirmed == nil
+        let detectionScope = capture.detectionScope, titleInset = capture.topInset
+        if let cached {
+            if let recognized = cached.recognition { setCorrectionCandidates(recognized, digest: page.digest) }
+            show(cached, cached: true)
+            if !makePatches || cached.textOnly != true {
                 if editOnReady { beginBubbleCorrection(for: page) }
                 return
             }
         }
-        if allowOpening, let client {
-            // Overlap the optional second CLI's initial handshake with OCR.
-            // This prepares a local transport only, without requesting a translation.
-            DispatchQueue.global(qos: .utility).async { try? client.prepareOpening() }
-        }
         let manual = corrections?.corrections(for: page, options: selected,
             legacyContext: (capture.source?.identity ?? "") + "|" + capture.windowTitle) ?? []
-        let taskID = UUID(), jobRunner = CommandRunner(), began = captureBegan ?? Date()
+        let wantsPreparation = selected.provider == .codex && action == .read && confirmed == nil
+        let reserved = wantsPreparation ? nextPage : nil
+        if reserved != nil { nextPage = nil }
+        let taskID = UUID(), jobRunner = reserved?.runner ?? CommandRunner(), began = captureBegan ?? Date()
+        let drawing = makePatches ? PageDrawing(began: began) : nil
+        let pendingPreview = PendingPagePreview()
         let captureTime = Date().timeIntervalSince(began)
         requestID = taskID; runner = jobRunner; requestDigest = page.digest; startTime = began
+        requestConfirmed = confirmed
         spinner.isHidden = false; spinner.startAnimation(nil); detailLabel.stringValue = ""
         setStatus("本地识字…")
         timerStatus = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -950,28 +1136,44 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             defer { group.leave() }
+            let cleanup = reserved?.release ?? (wantsPreparation
+                ? client?.preparePage(options: selected, runner: jobRunner) : nil)
+            let cleanupOpening = allowOpening ? client?.prepareOpening(runner: jobRunner) : nil
+            defer { cleanup?(); cleanupOpening?() }
             let result = Result {
                 try TranslationPipeline.run(runner: jobRunner, began: began, captureTime: captureTime, corrections: manual, renderPatches: makePatches,
                     recognize: { textReady in
-                        try ocr.recognize(page: page, runner: jobRunner, force: refreshOCR,
+                        if action == .retryMissing, let recognized = confirmed?.recognition,
+                           !makePatches || recognized.textOnly != true {
+                            return recognized
+                        }
+                        return try ocr.recognize(page: page, runner: jobRunner, force: action == .rerecognize,
                             makePatches: makePatches, earlyTranslation: allowOpening, detectionScope: detectionScope,
-                            progress: report, onTextReady: textReady)
+                            progress: report, onTextReady: { raw in
+                                let visible = raw.excludingReaderTitle(in: page.contentRect.size, topInset: titleInset)
+                                if visible.pendingRegions == nil || !visible.blocks.isEmpty { textReady(visible) }
+                            }).excludingReaderTitle(in: page.contentRect.size, topInset: titleInset)
                     }, translate: { recognized, context, preview in
-                        let seed = force ? nil : confirmed?.retrySeed(for: key, matching: context)
+                        let seed = action.forceTranslation ? nil : confirmed?.retrySeed(for: key, matching: context)
+                        if action == .retryMissing, seed == nil {
+                            throw AppError.message("识字结果已改变，请重新翻译。")
+                        }
                         if selected.provider == .google, let google {
                             return try google.translate(ocr: recognized, options: selected, runner: jobRunner,
-                                force: force, seed: seed, progress: report, preview: preview).0
+                                force: action.forceTranslation, seed: seed, progress: report, preview: preview).0
                         }
                         guard let client else { throw AppError.configuration("请先安装并登录 Codex。") }
                         return try client.translate(ocr: recognized, options: selected, runner: jobRunner,
-                            seed: seed, pageContext: context, progress: report, preview: preview).0
+                            seed: seed, pageContext: context, pageDigest: page.digest, progress: report, preview: preview).0
                     }, preview: { partial, timings, review in
+                        guard pendingPreview.offer((partial, timings, review)) else { return }
                         DispatchQueue.main.async {
-                            guard let self, self.requestID == taskID, self.options == selected,
+                            guard let (partial, timings, review) = pendingPreview.take(),
+                                  let self, self.requestID == taskID, self.options == selected,
                                   self.latestPage?.digest == page.digest else { return }
                             self.shownEntry = PageResult(options: selected, pageDigest: page.digest, translation: partial,
                                 elapsed: Date().timeIntervalSince(began), timings: timings, textOnly: !makePatches,
-                                review: review, state: .translating)
+                                review: review, state: .translating, drawing: drawing)
                             self.updateOverlay()
                             let total = partial.dialogues.count + partial.untranslatedCount
                             let progress = "已译 \(partial.translatedCount)/\(total)"
@@ -990,16 +1192,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 case .success(let processed):
                     let translation = processed.translation
                     let recognized = processed.recognition
-                    let state: PageProcessingState = translation.untranslatedCount == 0 ? .complete : .interrupted
-                    let entry = PageResult(options: selected, pageDigest: page.digest, translation: translation,
+                    let state: PageProcessingState = translation.untranslatedCount == 0 && translation.pauseReason == nil
+                        ? .complete : .interrupted
+                    var entry = PageResult(options: selected, pageDigest: page.digest, translation: translation,
                         elapsed: Date().timeIntervalSince(began), timings: processed.timings, textOnly: recognized.textOnly,
                         review: recognized.review, state: state, recognition: recognized)
                     if entry.isReusable {
                         self.recentPages.store(entry, for: key)
-                        if selected.provider == .codex { client?.remember(page: translation, options: selected) }
+                        if selected.provider == .codex { client?.remember(page: translation, options: selected, pageDigest: page.digest) }
                     }
+                    self.correctionHistory.select(key, newRevision: true)
                     self.setCorrectionCandidates(recognized, digest: page.digest)
+                    entry.drawing = drawing
+                    if translation.pauseReason != nil { self.pauseAutomaticTranslation() }
                     self.show(entry, cached: false)
+                    if self.readingEnabled, jobRunner.codexRequests > 0 { self.prepareCodex() }
                     if editOnReady, self.overlayButton.state == .on {
                         self.beginBubbleCorrection(for: page)
                     } else {
@@ -1018,7 +1225,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     self.updateOverlay()
                     let message = error.localizedDescription
                     self.pageFailure = (page.digest, message)
-                    if (error as? AppError)?.needsUserAction == true { self.stopWork() }
+                    if (error as? AppError)?.needsUserAction == true {
+                        if confirmed != nil { self.pauseAutomaticTranslation() }
+                        else { self.stopWork() }
+                    }
                     self.setStatus(message, error: true)
                     self.statusLabel.toolTip = message + "\n右键 Shiori 图标可重试此页。"
                 }
@@ -1026,7 +1236,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
     }
 
-    private func show(_ entry: PageResult, cached: Bool) {
+    private func show(_ result: PageResult, cached: Bool) {
+        var entry = result
+        if cached {
+            entry.timings = nil
+            entry.drawing = nil
+        }
         shownEntry = entry; modelError = nil; updateOverlay()
         if let failure = pageFailure, failure.digest == entry.pageDigest {
             setStatus(failure.message, error: true); return
@@ -1036,17 +1251,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let total = entry.translation.dialogues.count + entry.translation.skippedCount
         let rendered = overlay.renderedCount
         let partial = overlayButton.state == .on
-            ? "已译 \(translated)/\(total) · 显示 \(rendered)"
+            ? "已译 \(translated)/\(total) · 可显示 \(rendered)"
             : "已翻译 \(translated)/\(total) 处"
         let status: String
-        if entry.review == .unavailable {
+        if let reason = entry.translation.pauseReason {
+            status = reason
+        } else if entry.review == .unavailable {
             status = "补检未完成 · 已译 \(translated) 处"
         } else if entry.state == .interrupted {
             status = "本页未完成 · 已译 \(translated) 处"
         } else if entry.state == .translating {
             status = partial
         } else if total == 0 {
-            status = "未检测到日文"
+            status = "未检测到日文 · ⌃⌥E 框选翻译"
         } else if entry.translation.pendingCount > 0 {
             status = "已译 \(translated) · \(entry.translation.pendingCount) 处待确认"
         } else {
@@ -1055,25 +1272,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         setStatus(status, error: entry.review == .unavailable || entry.state == .interrupted)
         let unrecognized = entry.translation.ocrSkippedCount ?? 0
         var details = ["检测到 \(total) 处候选文字：已译 \(translated) 处，未译 \(entry.translation.untranslatedCount) 处，未识字 \(unrecognized) 处。"]
-        if entry.review == .unavailable { details.append("系统文字补检未完成，可在「阅读」菜单重新识字。") }
-        if entry.state == .interrupted { details.append("可右键 Shiori 图标重新翻译此页。") }
+        if entry.review == .unavailable { details.append("系统文字补检未完成。") }
+        switch PageAction.manual(for: entry) {
+        case .retryMissing: details.append("可右键 Shiori 图标补译本页。")
+        case .rerecognize: details.append("可右键 Shiori 图标重新识字。")
+        default: break
+        }
         if entry.translation.unclearCount > 0 {
             details.append("\(entry.translation.unclearCount) 处待确认，其中 \(entry.translation.preservedCount) 处保留原图。")
         }
         if overlayButton.state == .on, rendered < translated {
-            details.append("\(translated-rendered) 处未显示：" + overlay.omittedSummary + "。可从「阅读」菜单复制译文。")
+            let reasons = overlay.omittedSummary
+            let explanation = reasons.isEmpty ? "" : "（\(reasons)）"
+            details.append("\(translated-rendered) 处译文未显示\(explanation)。")
+            details.append("按住 ⌃⇧，将指针移到原文上查看译文。也可右键点按 Shiori 图标，选择「复制本页译文」。")
         }
         if !entry.translation.notes.isEmpty { details.append(entry.translation.notes) }
         if let timings = entry.timings {
             details.append(String(format: "读取 %.2f 秒，识字 %.2f 秒，翻译 %.2f 秒。", timings.capture ?? 0, timings.ocr, timings.codex))
-            if let first = timings.firstResult { details.append(String(format: "首条译文就绪用时 %.2f 秒。", first)) }
+            if !cached, let first = entry.drawing?.firstDraw {
+                details.append(String(format: "首次绘制译文用时 %.2f 秒。", first))
+            } else if !cached, entry.textOnly == true, let first = timings.firstResult {
+                details.append(String(format: "首条译文就绪用时 %.2f 秒。", first))
+            }
         }
         statusLabel.toolTip = details.joined(separator: "\n")
         detailLabel.stringValue = cached ? "" : String(format: "%.1f 秒", entry.elapsed)
     }
     private func validateCorrectionPage() async {
-        guard !captureBusy, let page = latestPage, let source = capture.source,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == source.processID else { return }
+        guard !captureBusy, let page = latestPage, let source = capture.source, let target = capture.selectedID,
+              ReaderCapture.isForeground(windowID: target, processID: source.processID) else { return }
+        let ticket = overlay.suspendedCorrectionID
         captureBusy = true
         defer { captureBusy = false }
         let epoch = operationEpoch
@@ -1081,7 +1310,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             // ScreenCaptureKit reads only the reader window, so the editor and
             // selection outlines cannot be mistaken for a new manga page.
             let current = try await capture.capture()
-            guard isCorrectingBubble, operationEpoch == epoch else { return }
+            guard isCorrectingBubble, operationEpoch == epoch, ticket == overlay.suspendedCorrectionID,
+                  ReaderCapture.isForeground(windowID: target, processID: source.processID) else { return }
             let selected = overlay.selectedBubbleID
             let translated = shownEntry?.translation.dialogues ?? []
             var body = translated.filter {
@@ -1092,24 +1322,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                let bounds = correctionCandidates?.dialogues.first(where: { $0.location == selected })?.bounds {
                 body.append(bounds)
             }
+            if let region = overlay.selectionDraft?.bounds { body.append(region) }
             // Reader controls can animate on pointer movement. Compare the
             // original bubble pixels instead, including the selected bubble.
             let unchanged = body.isEmpty ? current.hasSameContent(as: page)
                 : current.hasSameTextRegions(as: page, regions: body)
-            if !unchanged {
+            if unchanged {
+                overlay.resumeCorrection(afterValidating: ticket)
+            } else {
                 overlay.endCorrection()
                 overlay.hide()
                 setStatus("正在检查新页面…")
             }
         } catch {
-            guard isCorrectingBubble, operationEpoch == epoch else { return }
+            guard isCorrectingBubble, operationEpoch == epoch, ticket == overlay.suspendedCorrectionID,
+                  ReaderCapture.isForeground(windowID: target, processID: source.processID) else { return }
             overlay.endCorrection(); overlay.hide()
             setStatus(error is ReadingScopeError ? "等待原阅读页面…" : "等待阅读窗口…")
         }
     }
 
     private func setCorrectionCandidates(_ recognized: OCRPage, digest: String) {
-        correctionCandidates = (digest, recognized.blocks.map {
+        correctionCandidates = (digest, recognized.correctionBlocks.map {
             var value = Dialogue.recognized($0, text: "")
             value.preserveOriginal = true
             return value
@@ -1117,12 +1351,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     @objc private func editBubble() {
-        guard capture.isReading, runner == nil, !captureBusy, let page = latestPage,
-              let entry = shownEntry, entry.pageDigest == page.digest else { return }
+        if overlay.suspendedCorrectionID != nil { showReader(); return }
+        guard capture.isReading, runner == nil, correctionRunner == nil, let page = latestPage,
+              let entry = shownEntry, entry.pageDigest == page.digest, entry.options == options else { return }
+        if captureBusy {
+            if !isCorrectingBubble { pendingEdit = (operationEpoch, entry.id) }
+            return
+        }
         popover.performClose(nil)
         overlayButton.state = .on; defaults.set(true, forKey: "showOverlay")
         showReader()
-        if entry.textOnly == true { submit(page, force: false, editOnReady: true) }
+        if entry.textOnly == true { submit(page, editOnReady: true) }
         else { beginBubbleCorrection(for: page) }
     }
 
@@ -1131,7 +1370,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             setCorrectionCandidates(recognized, digest: page.digest)
         }
         updateOverlay()
-        if !overlay.beginCorrection() { setStatus("这页没有可选择的气泡") }
+        if !overlay.beginCorrection() { setStatus("请回到阅读窗口后再框选") }
     }
 
     private func saveCorrection(_ dialogue: Dialogue, page: CapturedPage, selected: TranslationOptions) throws {
@@ -1139,26 +1378,45 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
               let corrections else { throw AppError.message("页面已改变，请重新选择气泡。") }
         let order = correctionCandidates?.digest == page.digest
             ? correctionCandidates!.dialogues.map(\.location) : current.translation.dialogues.map(\.location)
-        let previousProfile = workProfiles?.profile(id: activeWorkID)
         let saved = corrections.corrections(for: page, options: selected,
             legacyContext: (capture.source?.identity ?? "") + "|" + capture.windowTitle)
-        var edited = dialogue
+        var edited = BubbleCorrection.mergingSelection(dialogue, with: saved)
         edited.correctionEngine = LocalOCR.engineVersion
-        let manual = saved.filter { $0.location != edited.location } + [edited]
+        let removing = edited.isSelection && edited.userRestoredOriginal == true
+        let manual = saved.filter { $0.location != edited.location } + (removing ? [] : [edited])
         try corrections.save(manual, for: page, options: selected)
-        let updated = BubbleCorrection.replacing(edited, in: current.translation, order: order)
+        let wasSkipped = current.recognition?.skippedBlocks?.contains { $0.id == edited.location } == true
+        let updated: PageTranslation
+        var recognition = current.recognition
+        if removing {
+            let old = current.translation
+            updated = PageTranslation(summary: old.summary, dialogues: old.dialogues.filter { $0.location != edited.location },
+                notes: old.notes, skippedCount: old.skippedCount, ocrSkippedCount: old.ocrSkippedCount)
+            recognition?.blocks.removeAll { $0.id == edited.location }
+        } else {
+            updated = BubbleCorrection.replacing(edited, in: current.translation, order: order, wasSkipped: wasSkipped)
+            recognition = recognition.map { TranslationPipeline.applyingCorrections($0, corrections: [edited]) }
+        }
         let entry = PageResult(options: selected, pageDigest: page.digest, translation: updated,
             elapsed: current.elapsed, timings: current.timings, textOnly: current.textOnly,
-            review: current.review, state: current.state, recognition: current.recognition)
-        correctionHistory.record(CorrectionSnapshot(translation: current.translation, profile: previousProfile,
+            review: current.review, state: updated.untranslatedCount == 0 ? .complete : .interrupted, recognition: recognition)
+        // The work glossary is edited separately in Work Settings. Committing
+        // or undoing a local bubble must not replace a work-wide term.
+        correctionHistory.select(PageKey(digest: page.digest, options: selected))
+        correctionHistory.record(CorrectionSnapshot(translation: current.translation, recognition: current.recognition,
             textOnly: current.textOnly, review: current.review, state: current.state, manual: saved), page: page.digest)
-        if var profile = previousProfile { profile.learn(edited); try? workProfiles?.save(profile) }
         updateRecentAfterCorrection(entry, page: page)
     }
 
     private func updateRecentAfterCorrection(_ entry: PageResult, page: CapturedPage) {
+        if let recognition = entry.recognition { setCorrectionCandidates(recognition, digest: page.digest) }
         let key = PageKey(digest: page.digest, options: entry.options)
-        recentPages.remove(key)
+        recentPages.invalidateCorrections(for: key)
+        if entry.options.provider == .codex && entry.isReusable {
+            client?.remember(page: entry.translation, options: entry.options, pageDigest: page.digest)
+        } else {
+            client?.forget(pageDigest: page.digest, options: entry.options)
+        }
         if entry.isReusable {
             recentPages.store(entry, for: key)
             if pageFailure?.digest == page.digest { pageFailure = nil }
@@ -1171,7 +1429,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
               let entry = shownEntry, entry.pageDigest == page.digest,
               let original = entry.translation.dialogues.first(where: { $0.location == id })
                 ?? (correctionCandidates?.digest == page.digest
-                    ? correctionCandidates?.dialogues.first(where: { $0.location == id }) : nil) else {
+                    ? correctionCandidates?.dialogues.first(where: { $0.location == id }) : nil)
+                ?? (overlay.selectionDraft?.location == id ? overlay.selectionDraft : nil) else {
             overlay.finishBubbleAction(id: id, dialogue: nil, error: "页面已改变，请重新选择气泡。")
             return
         }
@@ -1184,12 +1443,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 overlay.finishBubbleAction(id: id, dialogue: value)
                 return
             case .restoreOriginal:
+                if overlay.selectionDraft?.location == id || entry.recognition?.skippedBlocks?.contains(where: { $0.id == id }) == true {
+                    // This candidate already shows the original pixels. Discard
+                    // any draft without reporting an empty region as repaired.
+                    overlay.finishBubbleAction(id: id, dialogue: nil)
+                    return
+                }
                 let value = BubbleCorrection.restored(original)
                 try saveCorrection(value, page: page, selected: selected)
                 overlay.finishBubbleAction(id: id, dialogue: value)
                 return
             case .recognize, .translate: break
             }
+            let draft = overlay.draft
             let canTranslate = translationAvailable
             let ocr = ocr
             if case .translate = action, !canTranslate { throw AppError.message("翻译服务尚未就绪。") }
@@ -1214,14 +1480,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                             throw AppError.message("没有识别到文字，可以直接修改原文。")
                         }
-                        let reuseTranslation = BubbleCorrection.canReuseTranslation(original, recognizedSource: text)
+                        let keepDraft = BubbleCorrection.keepDraft(draft, for: original, recognizedSource: text)
+                        let reuseTranslation = keepDraft || BubbleCorrection.canReuseTranslation(original, recognizedSource: text)
                         DispatchQueue.main.async {
                             guard let self, self.correctionID == taskID, self.isCorrectingBubble,
                                   self.latestPage?.digest == page.digest, self.options == selected else { return }
                             self.overlay.showRecognizedSource(id: id, text: text, translating: !reuseTranslation && canTranslate)
                             if !reuseTranslation && canTranslate { self.setStatus("正在翻译气泡…") }
                         }
-                        if reuseTranslation { return nil }
+                        if keepDraft { return nil }
+                        if reuseTranslation { return original }
                         guard canTranslate else { throw AppError.message("已识字，翻译服务尚未就绪。") }
                         block = try BubbleCorrection.block(from: original, source: text)
                     case .translate(let source): block = try BubbleCorrection.block(from: original, source: source)
@@ -1230,17 +1498,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     let single = OCRPage(blocks: [block], skippedCount: 0, elapsed: 0)
                     let result: PageTranslation
                     if selected.provider == .google, let google {
-                        result = try google.translate(ocr: single, options: selected, runner: jobRunner, force: true).0
+                        result = try google.translate(ocr: single, options: selected, runner: jobRunner,
+                                                      force: true, cacheResult: false).0
                     } else if let client {
-                        result = try client.translate(ocr: single, options: selected, runner: jobRunner, pageContext: context).0
+                        result = try client.translate(ocr: single, options: selected, runner: jobRunner,
+                                                      pageContext: context, pageDigest: page.digest).0
                     } else { throw AppError.message("翻译服务尚未就绪。") }
                     try jobRunner.checkCancellation()
                     guard let value = result.dialogues.first(where: { $0.location == id }) else {
                         throw AppError.message("这个气泡未返回译文，请重试或手动填写。")
                     }
-                    var edited = value
-                    edited.userEdited = true
-                    return edited
+                    return value
                 }
                 DispatchQueue.main.async {
                     guard let self, self.correctionID == taskID else { return }
@@ -1248,8 +1516,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     guard self.isCorrectingBubble, self.latestPage?.digest == page.digest, self.options == selected else { return }
                     do {
                         let value = try result.get()
-                        if let value { try self.saveCorrection(value, page: page, selected: selected) }
-                        else { self.setStatus("气泡识字完成") }
+                        // OCR and translation update only the editor. Its Done
+                        // action commits the pair through the same path as typing.
+                        self.setStatus("请确认气泡修正")
                         self.overlay.finishBubbleAction(id: id, dialogue: value)
                     } catch {
                         self.overlay.finishBubbleAction(id: id, dialogue: nil, error: error.localizedDescription)
@@ -1263,7 +1532,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func finishBusyState() {
-        runner = nil; requestID = nil; requestDigest = nil; startTime = nil
+        runner = nil; requestID = nil; requestDigest = nil; requestConfirmed = nil; startTime = nil
         timerStatus?.invalidate(); timerStatus = nil; spinner.stopAnimation(nil); spinner.isHidden = true
         updateStatus()
     }
@@ -1272,7 +1541,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func restoreCorrection(redo: Bool) {
         guard capture.isReading, runner == nil, correctionRunner == nil, !captureBusy, let page = latestPage,
               let entry = shownEntry, entry.pageDigest == page.digest,
-              correctionHistory.page == page.digest,
+              correctionHistory.key == PageKey(digest: page.digest, options: options),
+              entry.options.readingScope == options.readingScope,
               redo ? correctionHistory.canRedo : correctionHistory.canUndo else { return }
         overlay.endCorrection(); showReader()
         captureBusy = true; let epoch = operationEpoch
@@ -1287,7 +1557,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 guard let corrections = self.corrections else { return }
                 let manual = corrections.corrections(for: page, options: entry.options)
                 let snapshot = CorrectionSnapshot(translation: entry.translation,
-                    profile: self.workProfiles?.profile(id: self.activeWorkID), textOnly: entry.textOnly,
+                    recognition: entry.recognition, textOnly: entry.textOnly,
                     review: entry.review, state: entry.state, manual: manual)
                 var history = self.correctionHistory
                 guard let restored = redo ? history.redo(current: snapshot, page: page.digest)
@@ -1295,8 +1565,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 try corrections.save(restored.manual, for: page, options: entry.options)
                 let saved = PageResult(options: entry.options, pageDigest: page.digest, translation: restored.translation,
                     elapsed: entry.elapsed, timings: entry.timings, textOnly: restored.textOnly,
-                    review: restored.review, state: restored.state, recognition: entry.recognition)
-                if let profile = restored.profile { try self.workProfiles?.save(profile) }
+                    review: restored.review, state: restored.state, recognition: restored.recognition)
                 self.correctionHistory = history
                 self.updateRecentAfterCorrection(saved, page: page)
                 self.setStatus(redo ? "已重做气泡修正" : "已撤销气泡修正")
@@ -1304,17 +1573,40 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             } catch { self.setStatus(error.localizedDescription, error: true) }
         }
     }
+    private func suspendTranslation() {
+        guard let digest = requestDigest else { return }
+        // The preview can replace the only confirmed partial revision. Restore
+        // it on suspension, leaving the overlay hidden until the next probe.
+        let confirmed = requestConfirmed
+        tracker.release(digest)
+        cancelTranslation()
+        guard let confirmed, confirmed.pageDigest == latestPage?.digest,
+              confirmed.options.readingScope == options.readingScope else { return }
+        shownEntry = confirmed
+        if !readingEnabled { setStatus("保留译文 · 等待继续阅读") }
+    }
     private func cancelTranslation() {
         runner?.cancel()
         if shownEntry?.state == .translating { shownEntry = nil; overlay.hide() }
         finishBusyState()
     }
     private func resetTracking() {
+        correctionHistory = CorrectionHistory()
+        tracker.reset(); resetProbeTracking()
+    }
+    private func resetProbeTracking() {
         lastReaderProbe = nil; changeBegan = nil
-        settlingProbe?.cancel(); settlingProbe = nil; didConfirmCandidate = false
-        tracker.reset(); probeTracker.reset(); lastProbeDigest = nil
+        settlingProbe?.cancel(); settlingProbe = nil; confirmationAttempts = 0
+        probeTracker.reset(); lastProbeDigest = nil
+    }
+    // Leave single-page tracking in place so confirmed lines remain visible
+    // on this page only. A manual retry can reuse them after service recovery.
+    private func pauseAutomaticTranslation() {
+        discardNextPage()
+        readingEnabled = false
     }
     private func stopWork() {
+        discardNextPage()
         overlay.endCorrection()
         correctionRunner?.cancel(); correctionRunner = nil; correctionID = nil
         operationEpoch += 1; readingEnabled = false
@@ -1324,8 +1616,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
     @objc private func stopClicked() { stopWork(); setStatus("已暂停") }
     @objc private func copyTranslation() {
-        guard let entry = shownEntry else { return }
-        let text = entry.translation.dialogues.map { "\($0.location)\n\($0.translation)" }.joined(separator: "\n\n")
+        guard let text = shownEntry?.translation.copyText, !text.isEmpty else { return }
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
         setStatus("译文已复制")
     }

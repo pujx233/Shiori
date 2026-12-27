@@ -96,6 +96,23 @@ struct OCRBlock: Codable {
     var vertical: Bool? = nil
     var fontSize: Double? = nil
     var uncertainFragments: [String]? = nil
+    var readingOrder: Int? = nil
+    // A draft flag or an embedded PNG cannot authorize erasure of open artwork.
+    // This receipt exists only in the live job, bound to the exact checked bytes.
+    fileprivate(set) var verifiedOpenPNG: Data? = nil
+    private enum CodingKeys: String, CodingKey {
+        case id, text, bounds, replacementPNG, replacementAllowed, textStyle, layoutBounds
+        case layoutRegions, vertical, fontSize, uncertainFragments, readingOrder
+    }
+
+    static func validPatch(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) as String? == "public.png",
+              CGImageSourceGetStatus(source) == .statusComplete, CGImageSourceGetCount(source) == 1,
+              CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) != nil,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return false }
+        return true
+    }
     var translationKind: String? {
         let words = text.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
         return textStyle != nil && words.count <= 4 && words.contains { (0x3040...0x30FF).contains($0.value) } ? "sound_effect" : nil
@@ -135,7 +152,7 @@ struct OCRStageTimings: Codable {
 
 struct OCRPage: Codable {
     var blocks: [OCRBlock]
-    let skippedCount: Int
+    var skippedCount: Int
     let elapsed: Double
     var textOnly: Bool? = nil
     var review: OCRReview = .complete
@@ -143,6 +160,30 @@ struct OCRPage: Codable {
     var regions: OCRRegionCounts? = nil
     // Only present on a reviewed opening group, never on a whole-page result.
     var pendingRegions: Int? = nil
+    var skippedBlocks: [OCRBlock]? = nil
+
+    // Unreadable regions are editable locally, never part of a provider request.
+    var correctionBlocks: [OCRBlock] {
+        guard let skippedBlocks, !skippedBlocks.isEmpty else { return blocks }
+        return (blocks + skippedBlocks).sorted { ($0.readingOrder ?? .max) < ($1.readingOrder ?? .max) }
+    }
+
+    func excludingReaderTitle(in size: CGSize, topInset: CGFloat) -> OCRPage {
+        guard topInset > 0 else { return self }
+        // Only the title next to the window buttons can be mistaken for
+        // dialogue. Keep adjacent page text and anything crossing the bar.
+        func isTitle(_ block: OCRBlock) -> Bool {
+            guard let box = block.bounds.rect(in: size) else { return false }
+            return box.minX >= 50 && box.maxX <= 220 && box.maxY <= topInset
+        }
+        var page = self
+        page.blocks.removeAll(where: isTitle)
+        if let skipped = page.skippedBlocks {
+            page.skippedBlocks = skipped.filter { !isTitle($0) }
+            page.skippedCount = max(0, page.skippedCount - skipped.filter(isTitle).count)
+        }
+        return page
+    }
 
     func hasSameText(as other: OCRPage) -> Bool {
         review == other.review && blocks.count == other.blocks.count
@@ -150,6 +191,50 @@ struct OCRPage: Codable {
                 a.id == b.id && a.text == b.text && a.uncertainFragments == b.uncertainFragments
                     && a.translationKind == b.translationKind
             }
+    }
+
+    // closed.json may also supply a saved correction's mask. open.json only
+    // authorizes recognized regions that passed the worker's overlap checks.
+    mutating func attachPatches(closed: [String: String], open: [String: String]) -> Bool {
+        guard pendingRegions == nil, textOnly != true else { return false }
+        var changed = false
+        func attach(_ block: inout OCRBlock, skipped: Bool) {
+            let artwork = block.textStyle != nil
+            if artwork {
+                guard !skipped, block.verifiedOpenPNG == nil else { return }
+            } else if block.replacementAllowed == true { return }
+            guard let encoded = (artwork ? open : closed)[block.id],
+                  let png = Data(base64Encoded: encoded), OCRBlock.validPatch(png) else { return }
+            block.replacementPNG = png
+            block.replacementAllowed = true
+            if artwork { block.verifiedOpenPNG = png }
+            changed = true
+        }
+        for index in blocks.indices { attach(&blocks[index], skipped: false) }
+        if !closed.isEmpty, let indices = skippedBlocks?.indices {
+            for index in indices { attach(&skippedBlocks![index], skipped: true) }
+        }
+        return changed
+    }
+}
+
+// A job can receive both files in one wake-up. The worker atomically replaces
+// each file, so ignore unchanged snapshots on unrelated events and timer ticks.
+private struct OCRPatchFile {
+    let url: URL
+    private var revision: (ino_t, off_t)?
+    init(_ url: URL) { self.url = url }
+
+    mutating func updates() -> [String: String] {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return [:] }
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0 else { return [:] }
+        let current = (info.st_ino, info.st_size)
+        if let revision, revision == current { return [:] }
+        guard let data = try? file.readToEnd() else { return [:] }
+        revision = current
+        return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
     }
 }
 
@@ -192,7 +277,7 @@ final class LocalOCR: @unchecked Sendable {
     private var runtime: URL?
     private var log: FileHandle?
     private var deferredPatchesDigest: String?
-    static let engineVersion = "nar-small-81ff4f3-1"
+    static let engineVersion = "nar-small-81ff4f3-2"
     private static let readerFolder = "models/nar-small-81ff4f3/"
     private static let package = readerFolder + "coreml/mangaocr_nar_small_fp16.mlpackage/"
     static let componentPaths = [
@@ -202,10 +287,18 @@ final class LocalOCR: @unchecked Sendable {
     ]
     static func componentsInstalled(at root: URL) -> Bool {
         let files = FileManager.default
-        return files.isExecutableFile(atPath: root.appendingPathComponent("venv/bin/python").path)
-            && componentPaths.allSatisfy { files.fileExists(atPath: root.appendingPathComponent($0).path) }
+        func readableFile(_ file: URL) -> Bool {
+            guard let values = try? file.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isReadableKey]) else { return false }
+            return values.isRegularFile == true && values.isReadable == true && (values.fileSize ?? 0) > 0
+        }
+        let python = root.appendingPathComponent("venv/bin/python")
+        return files.isExecutableFile(atPath: python.path) && readableFile(python)
+            && componentPaths.allSatisfy { readableFile(root.appendingPathComponent($0)) }
     }
 
+    static func verificationPending(at root: URL) -> Bool {
+        FileManager.default.fileExists(atPath: root.appendingPathComponent(".reader-verification-failed").path)
+    }
 
     init(support: URL, resources: URL, engineRoot: URL? = nil,
          visionPreparation: OCRVisionPreparation? = nil,
@@ -235,7 +328,12 @@ final class LocalOCR: @unchecked Sendable {
         stopProcess(); cleanup()
     }
 
-    private func start() throws {
+    private func start(preparing: Bool = false) throws {
+        // A cancelled repair can leave all model paths present, even with
+        // a previously warmed worker. Do not use them until verification ends.
+        guard !Self.verificationPending(at: root) else {
+            throw AppError.configuration("识字验证未完成，请在「设置」中修复组件。")
+        }
         if process?.isRunning == true { return }
         let python = root.appendingPathComponent("venv/bin/python")
         guard Self.componentsInstalled(at: root) else {
@@ -250,7 +348,7 @@ final class LocalOCR: @unchecked Sendable {
         log = try FileHandle(forWritingTo: logURL)
         let child = Process(), pipe = Pipe()
         child.executableURL = python
-        child.arguments = ["-u", script.path, root.path, directory.path]
+        child.arguments = ["-u", script.path, root.path, directory.path] + (preparing ? ["--prepare-reader"] : [])
         child.environment = CommandRunner.environment()
         child.standardInput = pipe; child.standardOutput = FileHandle.nullDevice; child.standardError = log
         // A missing/broken worker must become a recoverable job error, never a
@@ -277,10 +375,11 @@ final class LocalOCR: @unchecked Sendable {
         runtime = nil; process = nil; deferredPatchesDigest = nil
     }
 
-    // No dummy detector request can get ahead of a real page. Standalone
-    // benchmarks can still opt into a separate, cancellable Vision dry run.
-    func prepare(prepareVision: Bool = false) throws {
-        try serial.withLock { try start() }
+    // Use the small built-in Japanese sample once, alongside worker startup.
+    // A real request cancels this attempt without waiting for it to unwind.
+    // Never put a dummy detector page in front of the reader's first job.
+    func prepare(prepareVision: Bool = true) throws {
+        try serial.withLock { try start(preparing: true) }
         if prepareVision { visionPreparation.schedule() }
     }
 
@@ -351,8 +450,9 @@ final class LocalOCR: @unchecked Sendable {
         throw AppError.message("这个气泡识字超时，请重试。")
     }
 
-    // An opted-in reader may first receive a verified subset. Only the complete
-    // snapshot can populate the recognition cache or authorize deferred repairs.
+    // An opted-in reader may first receive a verified subset. A patch update
+    // reuses the exact whole-page text. Only the final snapshot can populate
+    // the recognition cache or authorize deferred repairs.
     func recognize(page: CapturedPage, runner: CommandRunner, force: Bool = false,
                    makePatches: Bool = true, earlyTranslation: Bool = false, detectionScope: String? = nil,
                    progress: (String) -> Void,
@@ -401,6 +501,9 @@ final class LocalOCR: @unchecked Sendable {
         var lastProgress = ""
         var deliveredText = false
         var deliveredOpening = false
+        var awaitingPatches: OCRPage?
+        var closedFile = OCRPatchFile(job.appendingPathComponent("closed.json"))
+        var openFile = OCRPatchFile(job.appendingPathComponent("open.json"))
         struct State: Decodable {
             let phase: String
             var completed: Int?; var total: Int?; var page: OCRPage?; var message: String?
@@ -422,6 +525,7 @@ final class LocalOCR: @unchecked Sendable {
                let data = try? Data(contentsOf: job.appendingPathComponent("text.json")),
                let text = try? JSONDecoder().decode(OCRPage.self, from: data), text.pendingRegions == nil {
                 deliveredText = true
+                if makePatches, onTextReady != nil { awaitingPatches = text }
                 onTextReady?(text)
             } else if allowOpening, !deliveredOpening, !deliveredText, !runner.isCancelled,
                       state?.phase == "recognizing" || state?.phase == "verifying",
@@ -430,6 +534,14 @@ final class LocalOCR: @unchecked Sendable {
                       opening.review == .complete, (opening.pendingRegions ?? 0) > 0 {
                 deliveredOpening = true
                 onTextReady?(opening)
+            }
+            if state?.phase == "repairing", !runner.isCancelled, var text = awaitingPatches {
+                let closed = closedFile.updates(), open = openFile.updates()
+                if (!closed.isEmpty || !open.isEmpty), text.attachPatches(closed: closed, open: open),
+                   !runner.isCancelled {
+                    awaitingPatches = text
+                    onTextReady?(text)
+                }
             }
             if let state {
                 switch state.phase {

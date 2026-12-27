@@ -4,6 +4,8 @@ import AppKit
 final class ServicesPanel: NSWindowController, NSWindowDelegate {
     private let resources: URL
     private let component = NSTextField(wrappingLabelWithString: "")
+    private let componentHelp = NSTextField(wrappingLabelWithString: "首次安装约需 2 GB 空间。")
+    private var componentButton: NSButton!
     private let storage = NSTextField(wrappingLabelWithString: "正在统计占用…")
     private let status = NSTextField(wrappingLabelWithString: "")
     private let updateStatus = NSTextField(wrappingLabelWithString: "")
@@ -43,13 +45,12 @@ final class ServicesPanel: NSWindowController, NSWindowDelegate {
         }
         heading("识字组件")
         component.font = .systemFont(ofSize: 12); add(component)
-        var setup = [button(OCRInstallation.isReady ? "修复组件" : "安装组件", #selector(installComponents))]
+        componentButton = button("安装组件", #selector(installComponents))
+        var setup: [NSButton] = [componentButton]
         if !CGPreflightScreenCaptureAccess() { setup.append(button("允许录屏…", #selector(screenPermission))) }
         if !BrowserContent.hasAccess { setup.append(button("允许辅助功能…", #selector(browserPermission))) }
         buttons(setup)
-        let help = NSTextField(wrappingLabelWithString: "首次安装约需 2 GB 空间。")
-        help.isHidden = OCRInstallation.isReady
-        help.font = .systemFont(ofSize: 11); help.textColor = .secondaryLabelColor; add(help)
+        componentHelp.font = .systemFont(ofSize: 11); componentHelp.textColor = .secondaryLabelColor; add(componentHelp)
         heading("旧版缓存")
         storage.font = .systemFont(ofSize: 12); add(storage)
         buttons([button("清理旧版缓存", #selector(clearCache))])
@@ -76,7 +77,11 @@ final class ServicesPanel: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) { cancelServices() }
     @objc func cancelServices() { runner?.cancel() }
     private func refreshStorage() {
-        component.stringValue = OCRInstallation.isReady ? "已安装" : "尚未安装"
+        let pending = LocalOCR.verificationPending(at: OCRInstallation.root)
+        let ready = OCRInstallation.isReady
+        componentButton.title = ready || pending ? "修复组件" : "安装组件"
+        componentHelp.isHidden = ready || pending
+        component.stringValue = ready ? "已安装" : pending ? "安装或验证未完成，请修复组件" : "尚未安装"
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let root = try? AppStorage.directory() else { return }
             let text = AppCacheManager.summary(root: root)
@@ -149,20 +154,36 @@ final class ServicesPanel: NSWindowController, NSWindowDelegate {
     }
     @objc private func updateApp() {
         guard let release else { return }
-        run("正在准备更新…", operation: { [resources] runner, progress in
-            try AppUpdater.prepare(release, resources: resources, runner: runner, progress: progress).path
+        guard Bundle.main.bundleURL.lastPathComponent == "Shiori.app" else {
+            status.stringValue = "请先将应用改回 Shiori.app，再安装更新。"
+            status.isHidden = false
+            return
+        }
+        let download: AppUpdater.Download
+        do {
+            guard FileManager.default.isWritableFile(atPath: Bundle.main.bundleURL.deletingLastPathComponent().path) else {
+                throw AppError.message("无法写入应用所在文件夹，请从 GitHub 发布页手动安装。")
+            }
+            download = try AppUpdater.Download(support: AppStorage.directory())
+        } catch {
+            status.stringValue = error.localizedDescription
+            status.isHidden = false
+            return
+        }
+        run("正在准备更新…", operation: { runner, progress in
+            try AppUpdater.prepare(release, download: download, runner: runner, progress: progress).path
         }, completion: { [weak self] path in
             guard let self else { return }
             do {
-                guard FileManager.default.isWritableFile(atPath: Bundle.main.bundleURL.deletingLastPathComponent().path) else {
-                    throw AppError.message("无法写入应用所在文件夹，请从 GitHub 发布页手动安装。")
+                let script = self.resources.appendingPathComponent("apply_update.sh")
+                guard FileManager.default.isReadableFile(atPath: script.path) else {
+                    throw AppError.message("无法读取更新脚本，请从 GitHub 发布页手动安装。")
                 }
                 let helper = Process(); helper.executableURL = URL(fileURLWithPath: "/bin/zsh")
-                helper.arguments = [self.resources.appendingPathComponent("apply_update.sh").path,
-                    String(ProcessInfo.processInfo.processIdentifier), path, Bundle.main.bundleURL.path,
-                    try AppStorage.directory().path]
+                helper.arguments = [script.path, String(ProcessInfo.processInfo.processIdentifier),
+                    path, Bundle.main.bundleURL.path, download.support.path]
                 helper.standardOutput = FileHandle.nullDevice; helper.standardError = FileHandle.nullDevice
-                try helper.run(); NSApp.terminate(nil)
+                try download.handOff(to: helper); NSApp.terminate(nil)
             } catch { self.status.stringValue = error.localizedDescription }
         })
     }

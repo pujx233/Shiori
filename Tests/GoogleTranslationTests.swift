@@ -78,7 +78,16 @@ struct GoogleTranslationTests {
         let input = page([block("a", "おはよう"), block("b", "帰ろう"), block("duplicate", "おはよう"),
                           block("multiline", "一行\n二行"), uncertain, block("unknown", "□")])
         var counts: [Int] = []
-        let result = try client.translate(ocr: input, options: options, runner: CommandRunner(), preview: { counts.append($0.dialogues.count) }).0
+        let measured = CommandRunner(), measuredAt = Date()
+        var firstNetworkPreview: Date?
+        let result = try client.translate(ocr: input, options: options, runner: measured, preview: { page in
+            counts.append(page.dialogues.count)
+            if page.translatedCount > 0 && firstNetworkPreview == nil { firstNetworkPreview = Date() }
+        }).0
+        if let sent = measured.firstRequestAt, let answer = measured.firstTranslationAt, let firstNetworkPreview {
+            try check(measuredAt <= sent && sent <= answer && answer <= firstNetworkPreview && measured.codexRequests == 0,
+                      "Google measures HTTP dispatch and its first valid answer, excluding local placeholders")
+        } else { throw AppError.message("FAIL: missing request/response times") }
         try check(result.dialogues.map(\.location) == input.blocks.map(\.id), "out-of-order responses retain every original ID and reading order")
         try check(result.dialogues[3].translation == "第一行。\n第二行。", "sentence fragments and embedded newline stay inside one bubble")
         try check(GoogleProtocolStub.requestCount("おはよう") == 1, "duplicate dialogue shares a request without dropping its second ID")
@@ -88,7 +97,10 @@ struct GoogleTranslationTests {
         try check(result.skippedCount == 2 && result.ocrSkippedCount == 2, "OCR omissions are counted separately from translation omissions")
 
         let moved = OCRBlock(id: "new-id", text: "おはよう", bounds: DialogueBounds(x: 700, y: 10, width: 60, height: 90))
-        let cached = try client.translate(ocr: page([moved]), options: options, runner: CommandRunner()).0
+        let cacheRunner = CommandRunner()
+        let cached = try client.translate(ocr: page([moved]), options: options, runner: cacheRunner).0
+        try check(cacheRunner.firstRequestAt == nil && cacheRunner.firstTranslationAt == nil,
+                  "cached text never counts as an HTTP request or answer")
         try check(cached.dialogues.first?.location == "new-id" && cached.dialogues.first?.bounds?.x == 700 && GoogleProtocolStub.total() == 4,
                   "single-bubble cache survives page changes and always binds current geometry")
         _ = try client.translate(ocr: page([moved]), options: options, runner: CommandRunner(), force: true)
@@ -98,6 +110,21 @@ struct GoogleTranslationTests {
         _ = try freshClient.translate(ocr: page([moved]), options: options, runner: CommandRunner())
         try check(GoogleProtocolStub.requestCount("おはよう") == 3, "a new reader session does not reuse disk translations")
 
+        GoogleProtocolStub.reset(["帰ろう": .init(fragments: ["一起回去吧"])])
+        let confirmed = PageTranslation(summary: "", dialogues: [Dialogue.recognized(input.blocks[0], text: "早安")],
+                                        notes: "", skippedCount: 1)
+        let retry = try client.translate(ocr: page(Array(input.blocks.prefix(2))), options: options, runner: CommandRunner(),
+                                         seed: confirmed).0
+        try check(retry.dialogues.map(\.translation) == ["早安", "一起回去吧"] && GoogleProtocolStub.total() == 1
+                  && GoogleProtocolStub.requestCount("帰ろう") == 1,
+                  "an explicit retry keeps confirmed text and asks only for the missing bubble despite an older cached answer")
+        GoogleProtocolStub.reset(["帰ろう": .init(fragments: ["试译"])])
+        let one = page([input.blocks[1]])
+        let draft = try client.translate(ocr: one, options: options, runner: CommandRunner(), force: true, cacheResult: false).0
+        let afterCancel = try client.translate(ocr: one, options: options, runner: CommandRunner()).0
+        try check(draft.dialogues.first?.translation == "试译" && afterCancel.dialogues.first?.translation == "一起回去吧"
+                  && GoogleProtocolStub.total() == 1, "an unconfirmed draft cannot overwrite the reading cache")
+
         GoogleProtocolStub.reset(["待って": .init(fragments: ["等等"], delay: 2)])
         let runner = CommandRunner(), start = Date()
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.12) { runner.cancel() }
@@ -106,16 +133,66 @@ struct GoogleTranslationTests {
             throw AppError.message("FAIL: cancellation ignored")
         } catch is CancellationError {
             try check(Date().timeIntervalSince(start) < 0.4, "page cancellation stops without waiting for HTTP timeout")
+            try check(runner.firstRequestAt != nil && runner.firstTranslationAt == nil,
+                      "a cancelled HTTP request has no response timing")
         }
 
-        GoogleProtocolStub.reset(["拒否": .init(fragments: [], status: 429, delay: 0.01)])
+        let cancelledAtPreview = CommandRunner()
+        GoogleProtocolStub.reset(["追加": .init(fragments: ["新增"])])
         do {
-            _ = try client.translate(ocr: page((0..<9).map { block("denied\($0)", "拒否\($0)") }), options: options, runner: CommandRunner(), force: true)
+            _ = try client.translate(ocr: page([moved, block("queued", "追加")]), options: options,
+                runner: cancelledAtPreview, preview: { _ in cancelledAtPreview.cancel() })
+            throw AppError.message("FAIL: preview cancellation ignored")
+        } catch is CancellationError {
+            try check(GoogleProtocolStub.total() == 0 && cancelledAtPreview.firstRequestAt == nil,
+                      "cancellation during a cached preview does not submit queued bubbles")
+        }
+
+        let localCheck = GoogleTranslationClient(configuration: configuration, pageTimeout: 3)
+        defer { localCheck.shutdown() }
+        let started = Date()
+        let localRunner = CommandRunner()
+        do {
+            _ = try localCheck.translate(ocr: page([block("long", String(repeating: "あ", count: 1667))]),
+                                         options: options, runner: localRunner)
+            throw AppError.message("FAIL: oversized text accepted")
+        } catch let error as AppError {
+            try check(error.localizedDescription.contains("过长") && localRunner.firstRequestAt == nil
+                      && Date().timeIntervalSince(started) < 1, "local validation never waits for a network callback")
+        }
+
+        let limited = GoogleTranslationClient(configuration: configuration)
+        defer { limited.shutdown() }
+        GoogleProtocolStub.reset(["拒否": .init(fragments: [], status: 429, retryAfter: "60")])
+        do {
+            _ = try limited.translate(ocr: page((0..<9).map { block("denied\($0)", "拒否\($0)") }), options: options, runner: CommandRunner(), force: true)
             throw AppError.message("FAIL: denied page accepted")
         } catch let error as AppError {
             try check(error.needsUserAction && error.localizedDescription.contains("频繁"), "rate limiting surfaces an actionable service error")
-            try check(GoogleProtocolStub.total() <= 3, "rate-limited page sends no queued requests and performs no retry")
+            try check(GoogleProtocolStub.total() == 1, "initial 429 stops the page after one real request")
         }
+        do {
+            _ = try limited.translate(ocr: one, options: options, runner: CommandRunner(), force: true)
+            throw AppError.message("FAIL: request sent during cooldown")
+        } catch let error as AppError {
+            try check(error.needsUserAction && GoogleProtocolStub.total() == 1, "manual retry respects Retry-After")
+        }
+        let epoch = Date(timeIntervalSince1970: 0)
+        try check(GoogleTranslationClient.retryDate("Thu, 01 Jan 1970 00:01:00 GMT", now: epoch) == epoch.addingTimeInterval(60)
+                  && GoogleTranslationClient.retryDate("15", now: epoch) == epoch.addingTimeInterval(15)
+                  && GoogleTranslationClient.retryDate(nil, now: epoch) == epoch.addingTimeInterval(30),
+                  "cooldown honors HTTP dates and seconds with a local fallback")
+        let interrupted = GoogleTranslationClient(configuration: configuration, concurrency: 1)
+        defer { interrupted.shutdown() }
+        GoogleProtocolStub.reset(["おはよう": .init(fragments: ["早安"]), "帰ろう": .init(fragments: [], status: 429, retryAfter: "0")])
+        let pair = page(Array(input.blocks.prefix(2)))
+        let saved = try interrupted.translate(ocr: pair, options: options, runner: CommandRunner()).0
+        try check(saved.pauseReason != nil && saved.untranslatedCount == 1 && saved.dialogues.map(\.translation) == ["早安"],
+                  "late 429 preserves confirmed work and pauses page tracking")
+        GoogleProtocolStub.reset(["帰ろう": .init(fragments: ["回去吧"])])
+        let resumed = try interrupted.translate(ocr: pair, options: options, runner: CommandRunner(), seed: saved).0
+        try check(resumed.pauseReason == nil && resumed.dialogues.map(\.translation) == ["早安", "回去吧"] && GoogleProtocolStub.total() == 1,
+                  "after cooldown only the missing bubble is requested")
 
         GoogleProtocolStub.reset(["一時的": .init(fragments: ["暂时"], statuses: [500, 200])])
         let recovered = try client.translate(ocr: page([block("recover", "一時的")]), options: options, runner: CommandRunner(), force: true).0
@@ -190,6 +267,7 @@ private final class GoogleProtocolStub: URLProtocol, @unchecked Sendable {
         var raw: Data? = nil
         var statuses: [Int]? = nil
         var errorCodes: [Int]? = nil
+        var retryAfter: String? = nil
     }
     private static let lock = NSLock()
     private static var replies: [String: Reply] = [:]
@@ -221,7 +299,9 @@ private final class GoogleProtocolStub: URLProtocol, @unchecked Sendable {
                 client?.urlProtocol(self, didFailWithError: NSError(domain: NSURLErrorDomain, code: codes[attempt])); return
             }
             let status = reply.statuses.map { $0[min(attempt, $0.count-1)] } ?? reply.status
-            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/2", headerFields: ["Content-Type": "application/json"])!
+            var headers = ["Content-Type": "application/json"]
+            headers["Retry-After"] = reply.retryAfter
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/2", headerFields: headers)!
             let data = reply.raw ?? (try! JSONSerialization.data(withJSONObject: ["sentences": reply.fragments.map { ["trans": $0] }]))
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)

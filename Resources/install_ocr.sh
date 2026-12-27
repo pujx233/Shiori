@@ -14,8 +14,18 @@ if [[ ! -x "$SHIORI_UV" ]]; then
   exit 1
 fi
 mkdir -p "$SHIORI_OCR_ROOT"
+# A failed dependency install or model download can leave every expected
+# path present. Clear the marker only after the reader also passes inference.
+verification="$SHIORI_OCR_ROOT/.reader-verification-failed"
+touch "$verification"
 SHIORI_CHILD=''
-trap 'if [[ -n "$SHIORI_CHILD" ]]; then kill -TERM "$SHIORI_CHILD" 2>/dev/null || true; fi' TERM INT EXIT
+SHIORI_TEMP=''
+cleanup_install() {
+  if [[ -n "$SHIORI_CHILD" ]]; then kill -TERM "$SHIORI_CHILD" 2>/dev/null || true; fi
+  if [[ -n "$SHIORI_TEMP" ]]; then rm -rf "$SHIORI_TEMP"; fi
+}
+trap cleanup_install EXIT
+trap 'exit 1' TERM INT HUP
 run_step() {
   "$@" &
   SHIORI_CHILD=$!
@@ -35,4 +45,26 @@ run_step "$SHIORI_UV" pip install --python "$SHIORI_OCR_ROOT/venv/bin/python" --
 print '{"message":"正在下载并校验识字与去字模型…"}'
 setup="$SHIORI_RESOURCES/setup_ocr.py"
 if [[ ! -f "$setup" ]]; then setup="$SHIORI_RESOURCES/../Scripts/setup_ocr.py"; fi
-exec "$SHIORI_OCR_ROOT/venv/bin/python" "$setup"
+run_step "$SHIORI_OCR_ROOT/venv/bin/python" "$setup"
+
+# SETUP_OCR.command can run before BUILD.command in a source checkout.
+# A packaged install must always test its own signed reader.
+print '{"message":"正在验证本地识字模型…"}'
+reader="$SHIORI_RESOURCES/../Helpers/ShioriReader"
+if [[ ! -x "$reader" && -f "$SHIORI_RESOURCES/../Helpers/ShioriReader.swift" ]]; then
+  SHIORI_TEMP=$(mktemp -d "${TMPDIR:-/tmp}/shiori-verify.XXXXXX")
+  reader="$SHIORI_TEMP/ShioriReader"
+  run_step /usr/bin/xcrun swiftc -swift-version 5 -O -target arm64-apple-macosx15.0 \
+    "$SHIORI_RESOURCES/../Helpers/ShioriReader.swift" -framework CoreML -o "$reader"
+fi
+if [[ ! -x "$reader" ]]; then
+  print -u2 '缺少识字助手，请重新下载完整的 Shiori 安装包。'
+  exit 1
+fi
+run_step "$reader" "$SHIORI_OCR_ROOT/models/nar-small-81ff4f3" --verify
+# Cold macOS library checks can otherwise consume most of the first page's
+# timeout. A dependency that cannot actually load also needs repair.
+print '{"message":"正在加载并验证文字检测组件，首次运行可能需要一两分钟…"}'
+run_step "$SHIORI_OCR_ROOT/venv/bin/python" -B "$SHIORI_RESOURCES/ocr_worker.py" "$SHIORI_OCR_ROOT" --verify-detector
+rm -f "$verification"
+print '{"message":"本地识字模型已通过验证"}'

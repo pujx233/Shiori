@@ -54,6 +54,39 @@ final class WorkSettingsPanel: NSWindowController, NSTableViewDataSource, NSTabl
     private var words: [WorkTerm] = []
     var onSave: ((WorkProfile) throws -> Void)?
 
+    static func populate(_ chooser: NSPopUpButton, profiles: [WorkProfile], selectedID: String) {
+        // NSPopUpButton.addItem(withTitle:) removes an earlier item with the
+        // same title. Window titles repeat across chapters, so use work IDs.
+        chooser.removeAllItems()
+        let counts = Dictionary(grouping: profiles, by: \.title).mapValues(\.count)
+        let commands: Set<String> = ["新建作品…", "重命名…"]
+        // An existing work may already be named e.g. 漫画（1）.
+        var reserved = Set(counts.keys).union(commands)
+        var positions: [String: Int] = [:]
+        func add(_ title: String, id: String) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.representedObject = id
+            chooser.menu?.addItem(item)
+        }
+        let ordered = profiles.sorted(by: WorkProfile.ordered)
+        for profile in ordered {
+            var title = profile.title
+            if counts[title] != 1 || commands.contains(title) {
+                var position = positions[title, default: 0]
+                repeat {
+                    position += 1
+                    title = "\(profile.title)（\(position)）"
+                } while !reserved.insert(title).inserted
+                positions[profile.title] = position
+            }
+            add(title, id: profile.id)
+        }
+        chooser.menu?.addItem(.separator())
+        add("新建作品…", id: "new")
+        add("重命名…", id: "rename")
+        chooser.selectItem(at: chooser.indexOfItem(withRepresentedObject: selectedID))
+    }
+
     init(profile: WorkProfile, profiles: [WorkProfile], showsStyle: Bool = true) {
         self.selected = profile; self.profiles = profiles
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: showsStyle ? 510 : 420),
@@ -73,14 +106,7 @@ final class WorkSettingsPanel: NSWindowController, NSTableViewDataSource, NSTabl
             view.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32).isActive = true
         }
         add(NSTextField(labelWithString: "作品"))
-        for item in profiles {
-            chooser.addItem(withTitle: item.title)
-            chooser.lastItem?.representedObject = item.id
-        }
-        chooser.menu?.addItem(.separator())
-        chooser.addItem(withTitle: "新建作品…"); chooser.lastItem?.representedObject = "new"
-        chooser.addItem(withTitle: "重命名…"); chooser.lastItem?.representedObject = "rename"
-        chooser.selectItem(at: profiles.firstIndex(where: { $0.id == profile.id }) ?? 0)
+        Self.populate(chooser, profiles: profiles, selectedID: profile.id)
         chooser.target = self; chooser.action = #selector(changed)
         chooser.setAccessibilityLabel("作品"); add(chooser)
         name.placeholderString = "作品名称"; name.setAccessibilityLabel("作品名称")
@@ -130,7 +156,8 @@ final class WorkSettingsPanel: NSWindowController, NSTableViewDataSource, NSTabl
         if let id = chooser.selectedItem?.representedObject as? String,
            let profile = profiles.first(where: { $0.id == id }) { display(profile) }
         else if chooser.selectedItem?.representedObject as? String == "rename" {
-            if let index = profiles.firstIndex(where: { $0.id == selected.id }) { chooser.selectItem(at: index) }
+            let index = chooser.indexOfItem(withRepresentedObject: selected.id)
+            chooser.selectItem(at: index >= 0 ? index : chooser.indexOfItem(withRepresentedObject: "new"))
             name.isHidden = false; window?.makeFirstResponder(name)
         } else {
             display(WorkProfile(id: "work:" + UUID().uuidString, title: ""))

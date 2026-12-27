@@ -2,6 +2,38 @@ import Foundation
 import CoreGraphics
 
 enum BubbleCorrection {
+    static func selection(from start: CGPoint, to end: CGPoint, in size: CGSize) -> Dialogue? {
+        let rect = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
+                          width: abs(end.x - start.x), height: abs(end.y - start.y))
+            .intersection(CGRect(origin: .zero, size: size))
+        guard !rect.isNull, rect.width >= 8, rect.height >= 8 else { return nil }
+        let bounds = DialogueBounds(x: rect.minX * 1000 / size.width, y: rect.minY * 1000 / size.height,
+                                    width: rect.width * 1000 / size.width, height: rect.height * 1000 / size.height)
+        return Dialogue(location: "selection:" + UUID().uuidString, original: "", translation: "",
+                        bounds: bounds, replacementAllowed: false)
+    }
+
+    // Redrawing the same selection revises it. A partially overlapping
+    // rectangle (or any machine-detected bubble) remains independent.
+    static func mergingSelection(_ value: Dialogue, with saved: [Dialogue]) -> Dialogue {
+        let size = CGSize(width: 1000, height: 1000)
+        guard value.isSelection, value.userRestoredOriginal != true,
+              !saved.contains(where: { $0.location == value.location }),
+              let rect = value.bounds?.rect(in: size) else { return value }
+        for old in saved.reversed() where old.isSelection {
+            guard let prior = old.bounds?.rect(in: size) else { continue }
+            let overlap = prior.intersection(rect)
+            guard !overlap.isNull else { continue }
+            let area = overlap.width * overlap.height
+            if area >= 0.80 * (rect.width * rect.height + prior.width * prior.height - area) {
+                var updated = value
+                updated.location = old.location
+                return updated
+            }
+        }
+        return value
+    }
+
     static func block(from dialogue: Dialogue, source: String? = nil) throws -> OCRBlock {
         guard let bounds = dialogue.bounds else { throw AppError.message("这个气泡的位置不完整。") }
         let text = (source ?? dialogue.original).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -18,6 +50,14 @@ enum BubbleCorrection {
               rect.width >= 4, rect.height >= 4,
               let image = page.image.cropping(to: rect) else { throw AppError.message("无法读取这个气泡。") }
         return try CapturedPage(image: image)
+    }
+
+    static func keepDraft(_ draft: (source: String, translation: String)?, for original: Dialogue,
+                          recognizedSource: String) -> Bool {
+        guard let draft, draft.source == recognizedSource,
+              !draft.translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return draft.translation != original.translation || draft.source != original.original
+            || canReuseTranslation(original, recognizedSource: recognizedSource)
     }
 
     static func canReuseTranslation(_ dialogue: Dialogue, recognizedSource: String) -> Bool {
@@ -41,13 +81,17 @@ enum BubbleCorrection {
         return value
     }
 
-    static func replacing(_ dialogue: Dialogue, in page: PageTranslation, order: [String]) -> PageTranslation {
+    static func replacing(_ dialogue: Dialogue, in page: PageTranslation, order: [String],
+                          wasSkipped: Bool = false) -> PageTranslation {
         let existed = page.dialogues.contains { $0.location == dialogue.location }
         var items = page.dialogues.filter { $0.location != dialogue.location } + [dialogue]
         let indexes = Dictionary(order.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { a, _ in a })
         items.sort { (indexes[$0.location] ?? Int.max) < (indexes[$1.location] ?? Int.max) }
+        // skippedCount contains both OCR omissions and missing translations.
+        // Recovering one OCR region must not consume an unrelated missing translation.
+        let ocrSkipped = page.ocrSkippedCount.map { max(0, $0 - (wasSkipped && !existed ? 1 : 0)) }
         return PageTranslation(summary: page.summary, dialogues: items, notes: page.notes,
-                               skippedCount: max(page.ocrSkippedCount ?? 0, page.skippedCount - (existed ? 0 : 1)),
-                               ocrSkippedCount: page.ocrSkippedCount)
+                               skippedCount: max(ocrSkipped ?? 0, page.skippedCount - (existed || dialogue.isSelection ? 0 : 1)),
+                               ocrSkippedCount: ocrSkipped)
     }
 }

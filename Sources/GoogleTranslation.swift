@@ -10,6 +10,10 @@ final class GoogleTranslationClient: @unchecked Sendable {
     private let serial = NSLock()
     private let concurrency: Int
     private let pageTimeout: TimeInterval
+    // Accessed only while serial is held. Start with one real bubble until
+    // the service accepts it. A denied probe never fans out to a whole page.
+    private var serviceReady = false
+    private var retryAfter: Date?
 
     init(configuration: URLSessionConfiguration? = nil, concurrency: Int = 3, pageTimeout: TimeInterval = 25) {
         recent.countLimit = 128
@@ -36,7 +40,7 @@ final class GoogleTranslationClient: @unchecked Sendable {
     func shutdown() { session.invalidateAndCancel() }
 
     func translate(ocr: OCRPage, options: TranslationOptions, runner: CommandRunner, force: Bool = false,
-                   seed: PageTranslation? = nil,
+                   seed: PageTranslation? = nil, cacheResult: Bool = true,
                    progress: @escaping (String) -> Void = { _ in },
                    preview: ((PageTranslation) -> Void)? = nil) throws -> (PageTranslation, Double) {
         // Both UI previews and cache writes are delivered on the calling worker,
@@ -52,6 +56,9 @@ final class GoogleTranslationClient: @unchecked Sendable {
         }
 
         let began = Date(), mailbox = GoogleMailbox()
+        let interrupt = runner.addCancellationHandler { mailbox.cancel() }
+        defer { runner.removeCancellationHandler(interrupt) }
+        let namespace = "gtx-ja-zh-CN-v1|" + options.cacheNamespace
         var accepted: [String: Dialogue] = [:]
         var jobs: [GoogleWork] = []
         var plans: [String: GlossaryPlan] = [:]
@@ -60,17 +67,24 @@ final class GoogleTranslationClient: @unchecked Sendable {
         var next = 0, failures: [String] = []
         defer { active.values.forEach { $0.cancel() } }
 
-        func page() -> PageTranslation {
+        func page(paused reason: String? = nil) -> PageTranslation {
             let missing = ocr.blocks.count - accepted.count
-            let notes = failures.isEmpty ? "" : "Google 未能翻译 \(missing) 处：\(failures[0])"
+            let notes = reason ?? (failures.isEmpty ? "" : "Google 未能翻译 \(missing) 处：\(failures[0])")
             return PageTranslation(summary: "", dialogues: ocr.blocks.compactMap { accepted[$0.id] }, notes: notes,
-                                   skippedCount: ocr.skippedCount + missing, ocrSkippedCount: ocr.skippedCount)
+                                   skippedCount: ocr.skippedCount + missing, ocrSkippedCount: ocr.skippedCount,
+                                   pauseReason: reason)
+        }
+
+        func paused(_ reason: String) throws -> (PageTranslation, Double) {
+            try runner.checkCancellation()
+            let result = page(paused: reason)
+            guard result.translatedCount > 0 else { throw AppError.configuration(reason) }
+            return (result, Date().timeIntervalSince(began))
         }
 
         for block in ocr.blocks {
             try runner.checkCancellation()
             let source = Self.sourceText(block)
-            let namespace = "gtx-ja-zh-CN-v1|" + options.cacheNamespace
             if source.isEmpty { failures.append("原文为空。"); continue }
             if !TranslationText(source).hasReadableText {
                 accepted[block.id] = Dialogue.recognized(block, text: source)
@@ -81,7 +95,9 @@ final class GoogleTranslationClient: @unchecked Sendable {
                 accepted[block.id] = Dialogue.recognized(block, text: old.translation)
                 continue
             }
-            if !force, let text = recent.object(forKey: Self.cacheKey(source: source, namespace: namespace)) as String?, Self.usable(source: source, translation: text) {
+            // A missing bubble on a confirmed retry may still have an older
+            // translation in the per-text cache from before a forced retranslation.
+            if !force, seed == nil, let text = recent.object(forKey: Self.cacheKey(source: source, namespace: namespace)) as String?, Self.usable(source: source, translation: text) {
                 accepted[block.id] = Dialogue.recognized(block, text: text)
                 continue
             }
@@ -95,7 +111,11 @@ final class GoogleTranslationClient: @unchecked Sendable {
             }
         }
         if !accepted.isEmpty { preview?(page()) }
+        try runner.checkCancellation()
         guard !jobs.isEmpty else { progress("正在回填…"); return (page(), 0) }
+        if let retryAfter, retryAfter > Date() {
+            return try paused(GoogleTranslationError.limited(retryAfter).localizedDescription)
+        }
         progress("正在翻译…")
 
         while next < jobs.count || !active.isEmpty {
@@ -104,7 +124,9 @@ final class GoogleTranslationClient: @unchecked Sendable {
                 failures.append("等待超时，请重试。")
                 break
             }
-            while active.count < concurrency && next < jobs.count {
+            let limit = serviceReady ? concurrency : 1
+            while active.count < limit && next < jobs.count {
+                try runner.checkCancellation()
                 let index = next, job = jobs[index]
                 if let earliest = job.readyAt, Date() < earliest { break }
                 next += 1
@@ -121,13 +143,20 @@ final class GoogleTranslationClient: @unchecked Sendable {
                 }
                 active[index] = task
                 task.resume()
+                runner.recordRequest(.google)
             }
-            for (index, result) in mailbox.take(timeout: 0.05) {
+            // A local validation error has no URLSession callback to wake us.
+            if active.isEmpty && next == jobs.count { break }
+            let deadline = began.addingTimeInterval(pageTimeout)
+            let retryAt = next < jobs.count && active.count < limit ? jobs[next].readyAt : nil
+            var denied: GoogleTranslationError?
+            for (index, result) in mailbox.take(until: min(retryAt ?? deadline, deadline)) {
                 active.removeValue(forKey: index)
                 try runner.checkCancellation()
                 let job = jobs[index]
                 switch result {
                 case .success(let raw):
+                    serviceReady = true
                     let text: String
                     do { text = try plans[job.source]?.restore(raw) ?? raw }
                     catch { failures.append(error.localizedDescription); continue }
@@ -135,14 +164,23 @@ final class GoogleTranslationClient: @unchecked Sendable {
                         failures.append("部分原文未能翻译。"); continue
                     }
                     for block in job.blocks { accepted[block.id] = Dialogue.recognized(block, text: text) }
-                    recent.setObject(text as NSString, forKey: Self.cacheKey(source: job.source, namespace: job.namespace),
-                                     cost: job.source.utf8.count + text.utf8.count)
+                    if let first = job.blocks.first, accepted[first.id]?.preserveOriginal != true {
+                        runner.recordTranslation()
+                    }
+                    if cacheResult {
+                        recent.setObject(text as NSString, forKey: Self.cacheKey(source: job.source, namespace: job.namespace),
+                                         cost: job.source.utf8.count + text.utf8.count)
+                    }
                     preview?(page())
                 case .failure(let error):
                     if let problem = error as? GoogleTranslationError, problem.stopsPage {
                         // In particular, do not continue sending queued bubbles
                         // after 403/429 or try a different endpoint.
-                        throw AppError.configuration(problem.localizedDescription)
+                        if case .limited(let until) = problem {
+                            retryAfter = max(retryAfter ?? until, until)
+                        }
+                        denied = problem
+                        continue
                     }
                     if job.attempt == 0, Self.retryable(error), Date().timeIntervalSince(began) + 0.35 < pageTimeout {
                         // Requeue only this bubble once, after current page work.
@@ -155,6 +193,12 @@ final class GoogleTranslationClient: @unchecked Sendable {
                     }
                     failures.append(Self.friendly(error))
                 }
+            }
+            // Keep successful responses already in this delivery. The defer
+            // above cancels outstanding tasks without dispatching more work.
+            if let denied {
+                serviceReady = false
+                return try paused(denied.localizedDescription)
             }
         }
         try runner.checkCancellation()
@@ -199,6 +243,9 @@ final class GoogleTranslationClient: @unchecked Sendable {
 
     static func parse(data: Data, response: URLResponse?) throws -> String {
         guard let http = response as? HTTPURLResponse else { throw GoogleTranslationError.invalidResponse }
+        if http.statusCode == 429 {
+            throw GoogleTranslationError.limited(retryDate(http.value(forHTTPHeaderField: "Retry-After")))
+        }
         guard (200..<300).contains(http.statusCode) else { throw GoogleTranslationError.status(http.statusCode) }
         guard data.count <= 1_048_576,
               let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -212,6 +259,18 @@ final class GoogleTranslationClient: @unchecked Sendable {
         let text = fragments.joined().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw GoogleTranslationError.invalidResponse }
         return text
+    }
+
+    static func retryDate(_ header: String?, now: Date = Date()) -> Date {
+        if let value = header?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            if let seconds = Int(value), seconds >= 0 { return now.addingTimeInterval(Double(seconds)) }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            if let date = formatter.date(from: value) { return max(now, date) }
+        }
+        return now.addingTimeInterval(30)
     }
 
     private static func friendly(_ error: Error) -> String {
@@ -238,26 +297,36 @@ private struct GoogleWork {
 private final class GoogleMailbox: @unchecked Sendable {
     private let condition = NSCondition()
     private var completed: [(Int, Result<String, Error>)] = []
+    private var cancelled = false
     func append(index: Int, result: Result<String, Error>) {
         condition.lock(); completed.append((index, result)); condition.signal(); condition.unlock()
     }
-    func take(timeout: TimeInterval) -> [(Int, Result<String, Error>)] {
+    func cancel() {
+        condition.lock(); cancelled = true; condition.broadcast(); condition.unlock()
+    }
+    func take(until deadline: Date) -> [(Int, Result<String, Error>)] {
         condition.lock(); defer { condition.unlock() }
-        if completed.isEmpty { _ = condition.wait(until: Date().addingTimeInterval(timeout)) }
+        if !cancelled && completed.isEmpty { _ = condition.wait(until: deadline) }
         let result = completed; completed.removeAll(); return result
     }
 }
 
 private enum GoogleTranslationError: LocalizedError {
-    case invalidResponse, textTooLong, status(Int)
+    case invalidResponse, textTooLong, status(Int), limited(Date)
     var stopsPage: Bool {
-        switch self { case .status(let code): return [401, 403, 429].contains(code); default: return false }
+        switch self {
+        case .limited, .status(401), .status(403): return true
+        default: return false
+        }
     }
     var errorDescription: String? {
         switch self {
         case .invalidResponse: return "Google 返回的内容无法读取。"
         case .textTooLong: return "单个气泡文字过长，请重新识别。"
-        case .status(429): return "Google 请求过于频繁，请稍后再试或切换 Codex。"
+        case .limited(let date):
+            let time = DateFormatter.localizedString(from: date,
+                dateStyle: Calendar.current.isDateInToday(date) ? .none : .short, timeStyle: .medium)
+            return "Google 请求过于频繁，请在 \(time) 后重试或切换 Codex。"
         case .status(401), .status(403): return "Google 暂时拒绝访问，请稍后再试或切换 Codex。"
         case .status(let code): return "Google 服务暂时不可用（\(code)）。"
         }

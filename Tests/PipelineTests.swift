@@ -29,7 +29,7 @@ struct PipelineTests {
         }, preview: { page, _, _ in lock.lock(); previews.append(page); lock.unlock() })
         try check(result.0.dialogues.first?.replacementPNG == patch, "early translation binds final background patches")
         try check(result.0.skippedCount == 1 && result.0.untranslatedCount == 0, "OCR omissions retain their own count")
-        try check(result.1.firstResult != nil, "first visible result is timed after geometry is ready")
+        try check(result.1.firstResult != nil, "first render candidate is timed after geometry is ready")
         try check(previews.allSatisfy { $0.dialogues.first?.replacementAllowed == true }, "all previews use repaired geometry")
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -118,6 +118,60 @@ struct PipelineTests {
         func wait(_ semaphore: DispatchSemaphore, _ label: String) throws {
             guard semaphore.wait(timeout: .now() + 2) == .success else { throw AppError.message("FAIL: " + label) }
         }
+        var openDraft = page([open])
+        let png64 = validPatch.base64EncodedString()
+        let confirmed = ["open": png64]
+        var unfinished = openDraft
+        unfinished.pendingRegions = 1
+        try check(!unfinished.attachPatches(closed: [:], open: confirmed), "an opening cannot consume overlap approvals")
+        var noOverlay = openDraft
+        noOverlay.textOnly = true
+        try check(!noOverlay.attachPatches(closed: [:], open: confirmed), "text-only recognition ignores patch messages")
+        var skippedArtwork = page([], skipped: 1)
+        skippedArtwork.skippedBlocks = [open]
+        try check(!skippedArtwork.attachPatches(closed: confirmed, open: confirmed), "unreadable artwork never gains a draft erasure")
+        try check(!openDraft.attachPatches(closed: confirmed, open: ["open": validPatch.prefix(32).base64EncodedString()])
+                  && !TranslationPipeline.earlyPatchIsReady(openDraft.blocks[0]),
+                  "a closed update and a truncated open PNG cannot authorize an embedded draft image")
+        try check(openDraft.attachPatches(closed: [:], open: confirmed)
+                  && TranslationPipeline.earlyPatchIsReady(openDraft.blocks[0])
+                  && !openDraft.attachPatches(closed: [:], open: confirmed),
+                  "a verified open patch is accepted exactly once")
+        var tampered = openDraft.blocks[0]
+        tampered.replacementPNG = patch
+        let persisted = try JSONDecoder().decode(OCRPage.self, from: JSONEncoder().encode(openDraft))
+        try check(!TranslationPipeline.earlyPatchIsReady(tampered) && !TranslationPipeline.earlyPatchIsReady(persisted.blocks[0]),
+                  "an open patch approval cannot be reused for other bytes or survive serialization")
+        var waiting = open
+        waiting.replacementAllowed = false
+        waiting.replacementPNG = nil
+        let another = OCRBlock(id: "other", text: "おやすみ", bounds: bounds, replacementAllowed: false, textStyle: "outlinedLight")
+        var updates = page([waiting, another])
+        var editedOpen = Dialogue.recognized(open, text: "沙沙")
+        editedOpen.userEdited = true
+        var editPreviews: [Bool] = []
+        let textPending = DispatchSemaphore(value: 0), finishText = DispatchSemaphore(value: 0)
+        let editedPage = try TranslationPipeline.run(runner: CommandRunner(), corrections: [editedOpen], recognize: { ready in
+            ready(updates)
+            try wait(textPending, "translation starts before an edited mask is available")
+            try check(updates.attachPatches(closed: [:], open: confirmed), "first open mask delivered")
+            ready(updates)
+            try check(updates.attachPatches(closed: [:], open: ["open": png64, "other": png64]), "next open mask delivered")
+            ready(updates)
+            try check(editPreviews == [false, true],
+                      "a saved edit becomes drawable without new text and an untranslated patch does not trigger another layout")
+            finishText.signal()
+            return updates
+        }, translate: { source, _, _ in
+            textPending.signal()
+            try wait(finishText, "allow remaining dialogue to complete")
+            return translated(source)
+        }, preview: { value, timings, _ in
+            guard timings.ocrCompletion == nil, value.dialogues.count == 1 else { return }
+            editPreviews.append(value.dialogues[0].replacementAllowed == true)
+        })
+        try check(editedPage.timings.translationBatches == 1 && editedPage.translation.dialogues.map(\.translation) == ["沙沙", "译：おやすみ"],
+                  "patch updates preserve manual text and cannot launch another translation")
         let first = block("first", "早い")
         let second = block("second", "後から")
         let send = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
@@ -170,6 +224,76 @@ struct PipelineTests {
                   && splitPreviews.last?.dialogues.map(\.location) == ["first"], "batch withdrawal cannot erase a different response")
         try check(split.timings.firstRequest! <= split.timings.ocr && split.timings.ocr <= split.timings.ocrCompletion!,
                   "opening, all text, and all patches have separate timing")
+        for problem in [AppError.message("Disconnected"), .configuration("Quota exhausted")] {
+            let confirmed = DispatchSemaphore(value: 0)
+            var snapshots: [[String]] = []
+            let partial = try TranslationPipeline.run(runner: CommandRunner(), recognize: { ready in
+                ready(opening)
+                try wait(confirmed, "opening reply committed")
+                return whole
+            }, translate: { input, context, preview in
+                if context.pendingRegions != nil { return translated(input) }
+                preview(translated(input))
+                throw problem
+            }, preview: { value, _, _ in
+                snapshots.append(value.dialogues.map(\.location))
+                confirmed.signal()
+            })
+            let key = PageKey(digest: "page", options: TranslationOptions(model: "fixture", effort: "low"))
+            let entry = PageResult(options: key.options, pageDigest: key.digest, translation: partial.translation,
+                                   elapsed: 1, state: .interrupted, recognition: partial.recognition)
+            try check(snapshots.contains(["first", "second"]) && snapshots.last == ["first"]
+                      && entry.translation.untranslatedCount == 1 && entry.translation.ocrSkippedCount == 2
+                      && !entry.isReusable && entry.retrySeed(for: key, matching: whole)?.dialogues.map(\.location) == ["first"],
+                      "a failed second batch retracts its preview but keeps the confirmed opening for a targeted retry")
+            try check(entry.translation.notes == problem.localizedDescription
+                      && entry.translation.pauseReason == (problem.needsUserAction ? problem.localizedDescription : nil),
+                      "only a service denial pauses reading after a confirmed opening")
+        }
+        let withdrawn = DispatchSemaphore(value: 0)
+        let restOnly = try TranslationPipeline.run(runner: CommandRunner(), recognize: { ready in
+            ready(opening)
+            try wait(withdrawn, "failed opening withdrawn while OCR is still running")
+            return whole
+        }, translate: { input, context, preview in
+            if context.pendingRegions == nil { return translated(input) }
+            preview(translated(input))
+            throw AppError.message("Lost opening")
+        }, preview: { value, _, _ in if value.dialogues.isEmpty { withdrawn.signal() } })
+        try check(restOnly.translation.dialogues.map(\.location) == ["second"] && restOnly.translation.untranslatedCount == 1,
+                  "an early transport failure cannot discard the remaining batch")
+        let paused = DispatchSemaphore(value: 0)
+        let denied = try TranslationPipeline.run(runner: CommandRunner(), recognize: { ready in
+            ready(opening)
+            try wait(paused, "a denied opening repair returns its confirmed text")
+            return whole
+        }, translate: { input, _, _ in
+            var value = translated(input)
+            value.pauseReason = "Quota exhausted"
+            return value
+        }, preview: { value, _, _ in if value.pauseReason != nil { paused.signal() } })
+        let restoredPage = try JSONDecoder().decode(PageTranslation.self, from: JSONEncoder().encode(denied.translation))
+        try check(denied.timings.translationBatches == 1 && denied.translation.untranslatedCount == 1
+                  && denied.translation.pauseReason != nil && restoredPage.pauseReason == nil,
+                  "a service pause prevents a later batch and is never serialized")
+        do {
+            _ = try TranslationPipeline.run(runner: CommandRunner(), recognize: { ready in ready(opening); return whole },
+                translate: { input, _, preview in
+                    preview(translated(input))
+                    throw AppError.message("Both failed")
+                }, preview: { _, _, _ in })
+            throw AppError.message("FAIL: two failed streams became a partial page")
+        } catch let error as AppError {
+            try check(error.localizedDescription == "Both failed", "two failed batches leave no confirmed translation")
+        }
+        do {
+            _ = try TranslationPipeline.run(runner: CommandRunner(), recognize: { ready in ready(opening); return whole },
+                translate: { input, context, _ in
+                    guard context.pendingRegions != nil else { throw CancellationError() }
+                    return translated(input)
+                }, preview: { _, _, _ in })
+            throw AppError.message("FAIL: a cancelled split request became a partial page")
+        } catch is CancellationError { try check(true, "a page turn still cancels the whole split request") }
         for invalid in [opening, page([block("first", "違う")]), page([second])] {
             do {
                 _ = try TranslationPipeline.run(runner: CommandRunner(), recognize: { ready in ready(opening); return invalid },
@@ -244,6 +368,43 @@ struct PipelineTests {
             preview: { _, _, _ in })
         try check(manualOnly.timings.translationBatches == 0 && manualOnly.translation.dialogues.first?.userEdited == true,
                   "a page containing only manual corrections completes locally")
+
+        var missed = block("first", "")
+        missed.readingOrder = 0
+        var later = second
+        later.readingOrder = 1
+        var missedLast = block("last", "")
+        missedLast.readingOrder = 2
+        let omissions = OCRPage(blocks: [later], skippedCount: 2, elapsed: 0, skippedBlocks: [missed, missedLast])
+        try check(omissions.correctionBlocks.map(\.id) == ["first", "second", "last"],
+                  "unreadable regions remain selectable in reading order")
+        let recovered = try TranslationPipeline.run(runner: CommandRunner(), corrections: [manual],
+            recognize: { ready in ready(omissions); return omissions },
+            translate: { input, context, _ in
+                guard input.blocks.map(\.id) == ["second"], context.blocks.map(\.text) == [manual.original, second.text]
+                else { throw AppError.message("Sent an unreadable or manually translated region") }
+                return translated(input)
+            }, preview: { _, _, _ in })
+        try check(recovered.recognition.skippedBlocks?.map(\.id) == ["last"]
+                  && recovered.translation.dialogues.map(\.location) == ["first", "second"]
+                  && recovered.translation.ocrSkippedCount == 1 && recovered.translation.untranslatedCount == 0
+                  && recovered.timings.translationBatches == 1,
+                  "manual recovery rebinds an omission without retranslating or consuming other omissions")
+        let again = TranslationPipeline.applyingCorrections(recovered.recognition, corrections: [manual])
+        try check(again.skippedCount == 1 && again.hasSameText(as: recovered.recognition),
+                  "reapplying a saved edit does not subtract the same region twice")
+        let blank = OCRPage(blocks: [], skippedCount: 1, elapsed: 0, skippedBlocks: [missed])
+        let local = try TranslationPipeline.run(runner: CommandRunner(), recognize: { _ in blank },
+            translate: { _, _, _ in throw AppError.message("Unconfirmed regions must stay local") },
+            preview: { _, _, _ in })
+        try check(local.recognition.correctionBlocks.count == 1 && local.timings.codexRequests == 0,
+                  "an entirely unreadable page still offers a local correction target")
+        var keepOriginal = manual
+        keepOriginal.userRestoredOriginal = true
+        keepOriginal.preserveOriginal = true
+        let restoredBlank = TranslationPipeline.applyingCorrections(blank, corrections: [keepOriginal])
+        try check(restoredBlank.skippedCount == 0 && restoredBlank.blocks.first?.text == manual.original,
+                  "restoring a corrected balloon keeps its confirmed text on the next recognition")
 
         func scope(_ raw: String) -> ReadingScope { ReadingScope(windowID: 5, documentURL: URL(string: raw)!) }
         try check(scope("https://shonenjumpplus.com/episode/42?page=1#viewer") == scope("https://shonenjumpplus.com/episode/42?page=8"), "known episode pagination stays in scope")

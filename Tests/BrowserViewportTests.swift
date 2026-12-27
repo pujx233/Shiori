@@ -21,6 +21,34 @@ struct BrowserViewportTests {
             guard value() else { throw AppError.message("FAIL: " + label) }
             checks += 1; print("PASS: " + label)
         }
+        func window(_ id: Int, owner: Int = 17, layer: Int = 0, alpha: Double = 1, width: CGFloat = 900) -> [String: Any] {
+            [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: owner,
+             kCGWindowLayer as String: layer, kCGWindowAlpha as String: alpha,
+             kCGWindowBounds as String: CGRect(x: 0, y: 0, width: width, height: 600).dictionaryRepresentation]
+        }
+        let windows = [window(1, owner: 22), window(2, layer: 3), window(3, alpha: 0),
+                       window(4, width: 100), window(5), window(6)]
+        try check(ReaderCapture.visibleWindowID(processID: 17, windows: windows) == 5,
+                  "a shared window snapshot selects the frontmost regular reader window")
+        try check(ReaderCapture.visibleWindowID(processID: 22, windows: windows) == 1 &&
+                  ReaderCapture.visibleWindowID(processID: 23, windows: windows) == nil,
+                  "a missing reader cannot inherit a different app's foreground window")
+        let size = CGSize(width: 1000, height: 1000)
+        let title = OCRBlock(id: "title", text: "可达阅读器",
+                             bounds: DialogueBounds(x: 82, y: 5, width: 64, height: 22))
+        let dialogue = OCRBlock(id: "body", text: "行こう",
+                                bounds: DialogueBounds(x: 82, y: 16, width: 64, height: 22))
+        let other = OCRBlock(id: "right", text: "うん",
+                             bounds: DialogueBounds(x: 350, y: 5, width: 64, height: 22))
+        let page = OCRPage(blocks: [title, dialogue, other], skippedCount: 0, elapsed: 0)
+        try check(page.excludingReaderTitle(in: size, topInset: 32).blocks.map(\.id) == ["body", "right"],
+                  "remove only the window title, preserving text across the bar and beside it")
+        try check(page.excludingReaderTitle(in: size, topInset: 0).blocks.count == 3,
+                  "full screen readers keep all top row dialogue")
+        let skipped = OCRPage(blocks: [], skippedCount: 2, elapsed: 0, skippedBlocks: [title, dialogue])
+            .excludingReaderTitle(in: size, topInset: 32)
+        try check(skipped.skippedCount == 1 && skipped.skippedBlocks?.first?.id == "body",
+                  "a skipped window title does not count as missing dialogue")
         let reader = ReaderCapture()
         reader.beginReading()
         try check(reader.isReading, "explicitly starting a session permits capture")

@@ -355,7 +355,7 @@ if arguments.contains("--render-panel") || arguments.contains("--self-test") || 
                 let recognized = try ocr.recognize(page: page, runner: CommandRunner(), progress: { fputs($0 + "\n", stderr) })
                 print(String(decoding: try encoder.encode(recognized), as: UTF8.self))
             } else {
-                let google = arguments.contains("--google") ? GoogleTranslationClient(concurrency: 6) : nil
+                let google = arguments.contains("--google") ? GoogleTranslationClient() : nil
                 let client = google == nil ? try CodexClient(resources: Bundle.main.resourceURL!, workspace: job) : nil
                 defer { client?.shutdown(); google?.shutdown() }
                 let options = TranslationOptions(model: google == nil ? model : GoogleTranslationClient.model,

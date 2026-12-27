@@ -16,18 +16,73 @@ enum CodexSpeed {
 // One official app-server process, with a fresh ephemeral conversation per page.
 // Only text/IDs cross this boundary; page geometry and erasure images stay local.
 final class CodexSession: @unchecked Sendable {
+    // TranslationOptions equality intentionally ignores speed for page caching.
+    // A live CLI thread must match the tier and effort used by its turn.
+    private struct ThreadSettings: Equatable {
+        let model: String
+        let effort: String
+        let serviceTier: String
+        let instructions: String
+
+        init(_ options: TranslationOptions, instructions: String) {
+            model = options.model
+            effort = options.effort
+            serviceTier = options.fast ? "priority" : "default"
+            self.instructions = instructions
+        }
+    }
+
     private let serial = NSLock()
+    private let preparationQueue = DispatchQueue(label: "Shiori.preparePage", qos: .userInitiated)
+    private let lifecycle = NSLock()
+    private var stopping = false
+    private var warming: (owner: CommandRunner, worker: CommandRunner)?
+    private var catalogRunner: CommandRunner?
     private let executable: URL
     private let directory: URL
     private var connection: CodexRPC?
+    private var prepared: (runner: CommandRunner, settings: ThreadSettings, id: String)?
     private var threadConfig: [String: Any] = [:]
 
     init(executable: URL, directory: URL) { self.executable = executable; self.directory = directory }
     deinit { shutdown() }
 
     func shutdown() {
+        let (worker, catalog) = lifecycle.withLock {
+            stopping = true
+            return (warming?.worker, catalogRunner)
+        }
+        worker?.cancel()
+        catalog?.cancel()
         serial.lock(); defer { serial.unlock() }
-        connection?.close(); connection = nil
+        prepared = nil; connection?.close(); connection = nil
+    }
+
+    // Speculation has its own cancellation token. Releasing an empty or
+    // fully corrected page interrupts a pending RPC immediately, without
+    // cancelling the successful page or waiting for the session lock.
+    func schedulePreparation(for owner: CommandRunner,
+                             work: @escaping @Sendable (CommandRunner) -> Void) -> () -> Void {
+        let worker = CommandRunner()
+        let hook = owner.addCancellationHandler { worker.cancel() }
+        let previous = lifecycle.withLock { () -> CommandRunner? in
+            guard !stopping else { return worker }
+            defer { warming = (owner, worker) }
+            return warming?.worker
+        }
+        previous?.cancel()
+        preparationQueue.async { [self] in
+            defer {
+                owner.removeCancellationHandler(hook)
+                lifecycle.withLock { if warming?.worker === worker { warming = nil } }
+            }
+            if !worker.isCancelled { work(worker) }
+            if worker.isCancelled { discardPreparation(for: owner) }
+        }
+        return { [self] in
+            worker.cancel()
+            preparationQueue.async { [self] in discardPreparation(for: owner) }
+        }
     }
 
     func prepare() throws {
@@ -35,21 +90,31 @@ final class CodexSession: @unchecked Sendable {
         _ = try connect(runner: CommandRunner())
     }
 
-    private func connect(runner: CommandRunner) throws -> CodexRPC {
+    func prepareTransport(worker: CommandRunner) throws {
+        guard serial.try() else { return }
+        defer { serial.unlock() }
+        _ = try connect(runner: worker, deadline: Date().addingTimeInterval(3))
+    }
+
+    private func connect(runner: CommandRunner, deadline: Date? = nil) throws -> CodexRPC {
+        try runner.checkCancellation()
+        guard !lifecycle.withLock({ stopping }) else { throw CancellationError() }
         if let connection, connection.isRunning { return connection }
-        connection?.close(); connection = nil
+        prepared = nil; connection?.close(); connection = nil
         let rpc = try CodexRPC(executable: executable, directory: directory)
         do {
             _ = try rpc.request("initialize", params: [
                 "clientInfo": ["name": "shiori", "title": "Shiori", "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"],
                 "capabilities": ["experimentalApi": true]
-            ], runner: runner)
+            ], runner: runner, deadline: deadline ?? Date().addingTimeInterval(20))
             try rpc.notify("initialized", params: [:])
-            let account = try rpc.request("account/read", params: ["refreshToken": false], runner: runner)
+            let account = try rpc.request("account/read", params: ["refreshToken": false], runner: runner,
+                                          deadline: deadline ?? Date().addingTimeInterval(20))
             guard (account["account"] as? [String: Any])?["type"] as? String == "chatgpt" else {
                 throw AppError.configuration("请先在 Codex 中登录 ChatGPT 账号，再重试。")
             }
-            let config = try rpc.request("config/read", params: ["includeLayers": false], runner: runner)["config"] as? [String: Any] ?? [:]
+            let config = try rpc.request("config/read", params: ["includeLayers": false], runner: runner,
+                                         deadline: deadline ?? Date().addingTimeInterval(20))["config"] as? [String: Any] ?? [:]
             // Empty tables merge with user config. Explicitly disable each configured
             // MCP server for this translator's thread; never edit the user's settings.
             let servers = config["mcp_servers"] as? [String: Any] ?? [:]
@@ -62,7 +127,14 @@ final class CodexSession: @unchecked Sendable {
 
     func models() throws -> [ModelInfo] {
         serial.lock(); defer { serial.unlock() }
-        let runner = CommandRunner(), rpc = try connect(runner: CommandRunner())
+        let runner = CommandRunner()
+        lifecycle.withLock { catalogRunner = runner }
+        defer {
+            lifecycle.withLock { catalogRunner = nil }
+            // A CLI still producing model/list cannot accept a page promptly.
+            if runner.isCancelled { prepared = nil; connection?.close(); connection = nil }
+        }
+        let rpc = try connect(runner: runner)
         var catalog: [ModelInfo] = [], cursor: String?
         repeat {
             var params: [String: Any] = ["limit": 100, "includeHidden": false]
@@ -85,8 +157,61 @@ final class CodexSession: @unchecked Sendable {
         return catalog
     }
 
+    private func startThread(_ rpc: CodexRPC, settings: ThreadSettings,
+                             runner: CommandRunner, deadline: Date = Date().addingTimeInterval(20)) throws -> String {
+        var config = threadConfig
+        config["model_reasoning_effort"] = settings.effort
+        // Ask for no inherited instructions or tools. Keep our explicit tool
+        // restrictions for CLI versions that ignore the isolation flag.
+        let started = try rpc.request("thread/start", params: [
+            "model": settings.model, "modelProvider": "openai", "cwd": directory.path,
+            "serviceTier": settings.serviceTier,
+            "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true,
+            "baseInstructions": settings.instructions, "developerInstructions": "", "config": config,
+            "isolatedDynamicTools": true, "dynamicTools": [],
+            "environments": [], "allowProviderModelFallback": false
+        ], runner: runner, deadline: deadline)
+        guard let id = (started["thread"] as? [String: Any])?["id"] as? String else {
+            throw AppError.message("Codex 未能开始翻译。")
+        }
+        return id
+    }
+
+    // Let the CLI establish the connection during OCR. No page text is
+    // available here. Only translate() can issue a turn, once text is reviewed.
+    func preparePage(instructions: String, options: TranslationOptions, runner: CommandRunner, worker: CommandRunner? = nil) {
+        guard serial.try() else { return }
+        defer { serial.unlock() }
+        let worker = worker ?? runner
+        guard prepared == nil, !runner.isCancelled, !worker.isCancelled, runner.codexRequests == 0 else { return }
+        let deadline = Date().addingTimeInterval(3)
+        do {
+            let rpc = try connect(runner: worker, deadline: deadline)
+            let settings = ThreadSettings(options, instructions: instructions)
+            let id = try startThread(rpc, settings: settings, runner: worker, deadline: deadline)
+            prepared = (runner, settings, id)
+        } catch {
+            connection?.close(); connection = nil
+        }
+    }
+
+    func discardPreparation(for runner: CommandRunner) {
+        serial.lock(); defer { serial.unlock() }
+        guard let ready = prepared, ready.runner === runner else { return }
+        prepared = nil
+        _ = try? connection?.send("thread/unsubscribe", params: ["threadId": ready.id])
+    }
+
     func translate(prompt: String, instructions: String, schema: Any, options: TranslationOptions,
                    runner: CommandRunner, onText: @escaping (String) throws -> Void) throws -> TranslationReply {
+        try runner.checkCancellation()
+        // An explicit retranslation or editor action takes priority over
+        // reserving a thread for a different, as-yet-unseen page.
+        let (unrelated, catalog) = lifecycle.withLock {
+            (warming?.owner === runner ? nil : warming?.worker, catalogRunner)
+        }
+        unrelated?.cancel()
+        catalog?.cancel()
         while !serial.try() {
             try runner.checkCancellation()
             Thread.sleep(forTimeInterval: 0.015)
@@ -97,33 +222,39 @@ final class CodexSession: @unchecked Sendable {
         var threadID: String?, turnID: String?
         var turnFinished = false
         do {
-            let started = try rpc.request("thread/start", params: [
-                "model": options.model, "modelProvider": "openai", "cwd": directory.path,
-                "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true,
-                "baseInstructions": instructions, "developerInstructions": "", "config": threadConfig,
-                "environments": [], "allowProviderModelFallback": false
-            ], runner: runner)
-            guard let id = (started["thread"] as? [String: Any])?["id"] as? String else {
-                throw AppError.message("Codex 未能开始翻译。")
+            let settings = ThreadSettings(options, instructions: instructions)
+            let ready = prepared?.runner === runner ? prepared : nil
+            if ready != nil { prepared = nil }
+            let id: String
+            if let ready, ready.settings == settings {
+                id = ready.id
+            } else {
+                if let ready { _ = try rpc.send("thread/unsubscribe", params: ["threadId": ready.id]) }
+                id = try startThread(rpc, settings: settings, runner: runner)
             }
             threadID = id
             let deadline = Date().addingTimeInterval(180)
             var messageID: String?, text = "", finalText: String?, completed = false
+            var boundary = TranslationStream.PairBoundary()
             let receive: ([String: Any]) throws -> Void = { event in
                 guard let params = event["params"] as? [String: Any], params["threadId"] as? String == id else { return }
                 switch event["method"] as? String {
                 case "item/agentMessage/delta":
                     guard let itemID = params["itemId"] as? String, let delta = params["delta"] as? String else { return }
-                    if messageID != itemID { messageID = itemID; text = "" }
+                    if messageID != itemID {
+                        messageID = itemID; text = ""
+                        boundary = TranslationStream.PairBoundary()
+                    }
                     guard text.utf8.count + delta.utf8.count <= 1024 * 1024 else { throw AppError.message("译文超出单页长度限制。") }
                     text += delta
-                    // In the flat wire format a completed value ends with a quote.
-                    if delta.utf8.contains(34) { try onText(text) }
+                    // Keys, opening quotes and escaped punctuation cannot add
+                    // a bubble. Avoid re-decoding the whole page for each.
+                    if boundary.append(delta) { try onText(text) }
                 case "item/completed":
                     if let item = params["item"] as? [String: Any], item["type"] as? String == "agentMessage",
                        let value = item["text"] as? String {
                         finalText = value
-                        try onText(value)
+                        if value != text { try onText(value) }
                     }
                 case "turn/completed":
                     guard let turn = params["turn"] as? [String: Any] else { return }
@@ -139,10 +270,12 @@ final class CodexSession: @unchecked Sendable {
             }
             let turn = try rpc.request("turn/start", params: [
                 "threadId": id, "input": [["type": "text", "text": prompt]],
-                "model": options.model, "effort": options.effort, "outputSchema": schema,
-                "serviceTierForTurn": options.fast ? "priority" : "default"
+                "model": settings.model, "effort": settings.effort, "outputSchema": schema,
+                "serviceTierForTurn": settings.serviceTier
             ], runner: runner, deadline: deadline, onEvent: receive)
             turnID = (turn["turn"] as? [String: Any])?["id"] as? String
+            let interrupt = runner.addCancellationHandler { rpc.wake() }
+            defer { runner.removeCancellationHandler(interrupt) }
             while !completed { try receive(rpc.next(runner: runner, deadline: deadline)) }
             try runner.checkCancellation()
             guard let result = TranslationStream.reply(finalText ?? text, final: true) else {
@@ -248,6 +381,9 @@ private final class CodexRPC: @unchecked Sendable {
         try write(["id": sequence, "method": method, "params": params])
         return sequence
     }
+    func wake() {
+        condition.lock(); condition.broadcast(); condition.unlock()
+    }
     func next(runner: CommandRunner, deadline: Date) throws -> [String: Any] {
         while true {
             try runner.checkCancellation()
@@ -264,14 +400,19 @@ private final class CodexRPC: @unchecked Sendable {
                 return event
             }
             if ended || !process.isRunning { condition.unlock(); throw AppError.message("Codex 连接已中断，请重试此页。") }
-            _ = condition.wait(until: min(deadline, Date().addingTimeInterval(0.1)))
+            if !runner.isCancelled { _ = condition.wait(until: min(deadline, Date().addingTimeInterval(0.25))) }
             condition.unlock()
         }
     }
     func request(_ method: String, params: [String: Any], runner: CommandRunner,
                  deadline: Date = Date().addingTimeInterval(20),
                  onEvent: ([String: Any]) throws -> Void = { _ in }) throws -> [String: Any] {
+        try runner.checkCancellation()
+        guard Date() < deadline else { throw AppError.message("这页翻译超时，已停止。翻页后会继续。") }
         let id = try send(method, params: params)
+        if method == "turn/start" { runner.recordRequest(.codex) }
+        let interrupt = runner.addCancellationHandler { [weak self] in self?.wake() }
+        defer { runner.removeCancellationHandler(interrupt) }
         while true {
             let event = try next(runner: runner, deadline: deadline)
             if event["id"] as? Int == id {
@@ -288,6 +429,36 @@ private final class CodexRPC: @unchecked Sendable {
 // The wire format is a flat JSON object. Every bubble has a required string
 // property so no array position or ordering assumption can shift translations.
 enum TranslationStream {
+    // The schema permits only top-level string values. This scanner only
+    // locates complete pairs. JSONDecoder still validates the entire prefix.
+    struct PairBoundary {
+        private var quoted = false, escaped = false, value = false
+        private(set) var count = 0
+        private(set) var end = 0
+        private var offset = 0
+
+        @discardableResult mutating func append(_ chunk: String) -> Bool {
+            let before = count
+            for byte in chunk.utf8 {
+                offset += 1
+                if quoted {
+                    if escaped { escaped = false }
+                    else if byte == 92 { escaped = true }
+                    else if byte == 34 {
+                        quoted = false
+                        if value {
+                            end = offset
+                            count += 1
+                            value = false
+                        }
+                    }
+                } else if byte == 34 { quoted = true }
+                else if byte == 58 { value = true }
+            }
+            return count > before
+        }
+    }
+
     static func schema(ids: [String]) -> [String: Any] {
         var properties: [String: Any] = ["status": ["type": "string", "enum": ["ok", "partial", "refused", "unreadable"]],
                                          "message": ["type": "string"]]
@@ -303,30 +474,14 @@ enum TranslationStream {
 
     static func reply(_ text: String, final: Bool = false) -> TranslationReply? {
         guard !text.isEmpty, text.utf8.count <= 1024 * 1024 else { return nil }
-        let bytes = Array(text.utf8)
-        var quoted = false, escaped = false, value = false
-        var fields = 0, end = 0
-        for (index, byte) in bytes.enumerated() {
-            if quoted {
-                if escaped { escaped = false }
-                else if byte == 92 { escaped = true }
-                else if byte == 34 {
-                    quoted = false
-                    if value {
-                        end = index + 1
-                        fields += 1
-                        value = false
-                    }
-                }
-            } else if byte == 34 { quoted = true }
-            else if byte == 58 { value = true }
-        }
+        var boundary = PairBoundary()
+        guard boundary.append(text) else { return nil }
         // Decode complete string pairs only. Count their keys separately because
         // JSONDecoder collapses duplicate keys, including escaped equivalents.
-        guard end > 0 else { return nil }
-        let data = final ? Data(bytes) : Data(bytes[..<end] + [125])
+        var data = Data(text.utf8.prefix(final ? text.utf8.count : boundary.end))
+        if !final { data.append(125) }
         guard var pairs = try? JSONDecoder().decode([String: String].self, from: data),
-              pairs.count == fields else { return nil }
+              pairs.count == boundary.count else { return nil }
         let status = pairs.removeValue(forKey: "status")
         let message = pairs.removeValue(forKey: "message")
         if final && (status == nil || message == nil) { return nil }

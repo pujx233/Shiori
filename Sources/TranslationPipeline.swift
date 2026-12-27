@@ -1,5 +1,4 @@
 import Foundation
-import ImageIO
 
 // A reviewed opening group can overlap recognition of the remaining text.
 // The whole-page snapshot is authoritative, followed only by patch completion.
@@ -44,20 +43,50 @@ enum TranslationPipeline {
         }
     }
 
-    // Corrections belong to the caller's exact page. They may replace an
-    // OCR source string, but never supply stale positions or introduce regions
-    // the current recognition snapshot no longer contains.
+    // Use current geometry for detected bubbles. A hand-drawn rectangle is
+    // independent of detection and belongs only to this exact page and work.
     static func applyingCorrections(_ ocr: OCRPage, corrections: [Dialogue]) -> OCRPage {
-        guard !corrections.isEmpty else { return ocr }
-        let blocks = ocr.blocks.map { block -> OCRBlock in
+        var adjusted = ocr
+        if let skipped = adjusted.skippedBlocks, !skipped.isEmpty {
+            var ids = Set(ocr.blocks.map(\.id))
+            let unique = skipped.filter { ids.insert($0.id).inserted }
+            adjusted.skippedBlocks = unique
+            adjusted.skippedCount = max(unique.count, ocr.skippedCount - (skipped.count - unique.count))
+        }
+        guard !corrections.isEmpty else { return adjusted }
+        if let skipped = adjusted.skippedBlocks, !skipped.isEmpty {
+            let recovered = Set(skipped.compactMap { block -> String? in
+                guard let edit = correction(for: block, in: corrections),
+                      edit.userEdited == true,
+                      !edit.original.isEmpty, !edit.translation.isEmpty else { return nil }
+                return block.id
+            })
+            let ordered = adjusted.correctionBlocks
+            adjusted.skippedBlocks = skipped.filter { !recovered.contains($0.id) }
+            adjusted.skippedCount = max(0, adjusted.skippedCount - recovered.count)
+            let remaining = Set(adjusted.skippedBlocks?.map(\.id) ?? [])
+            adjusted.blocks = ordered.filter { !remaining.contains($0.id) }
+        }
+        adjusted.blocks = adjusted.blocks.map { block -> OCRBlock in
             guard let value = correction(for: block, in: corrections) else { return block }
-            return OCRBlock(id: block.id, text: value.original, bounds: block.bounds,
+            // A redraw reuses the selection ID, but its previous OCR snapshot still has the old rectangle.
+            let bounds = value.isSelection ? (value.bounds ?? block.bounds) : block.bounds
+            return OCRBlock(id: block.id, text: value.original, bounds: bounds,
                 replacementPNG: block.replacementPNG, replacementAllowed: block.replacementAllowed,
                 textStyle: block.textStyle, layoutBounds: block.layoutBounds, layoutRegions: block.layoutRegions,
-                vertical: block.vertical, fontSize: block.fontSize, uncertainFragments: nil)
+                vertical: block.vertical, fontSize: block.fontSize, uncertainFragments: nil, readingOrder: block.readingOrder,
+                verifiedOpenPNG: block.verifiedOpenPNG)
         }
-        var adjusted = ocr
-        adjusted.blocks = blocks
+        if adjusted.pendingRegions == nil {
+            var ids = Set(adjusted.blocks.map(\.id))
+            for value in corrections where value.isSelection && value.userEdited == true {
+                guard !value.translation.isEmpty, let bounds = value.bounds,
+                      bounds.rect(in: CGSize(width: 1000, height: 1000)) != nil,
+                      ids.insert(value.location).inserted else { continue }
+                adjusted.blocks.append(OCRBlock(id: value.location, text: value.original,
+                                                bounds: bounds, replacementAllowed: false))
+            }
+        }
         return adjusted
     }
 
@@ -72,8 +101,9 @@ enum TranslationPipeline {
         if let exact = corrections.last(where: {
             $0.location == block.id && ($0.correctionEngine == nil || $0.correctionEngine == LocalOCR.engineVersion || overlap($0) > 0.5)
         }) { return exact }
+        if block.id.hasPrefix("selection:") { return nil }
         let nearby = corrections.filter {
-            overlap($0) > 0.85 && ($0.original == block.text || ($0.correctionEngine != nil && $0.correctionEngine != LocalOCR.engineVersion))
+            !$0.isSelection && overlap($0) > 0.85 && ($0.original == block.text || ($0.correctionEngine != nil && $0.correctionEngine != LocalOCR.engineVersion))
         }
         if let textMatch = nearby.last(where: { $0.original == block.text }) { return textMatch }
         return nearby.count == 1 ? nearby[0] : nil
@@ -104,14 +134,9 @@ enum TranslationPipeline {
 
     static func earlyPatchIsReady(_ block: OCRBlock) -> Bool {
         // Never invoke the renderer's legacy white-cover fallback on a draft.
-        // Decode once at handoff, so damaged/missing PNG bytes cannot accidentally
-        // turn a replacementAllowed flag into permission to erase the artwork.
-        guard block.replacementAllowed == true, block.textStyle == nil,
-              let data = block.replacementPNG,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetType(source) as String? == "public.png",
-              CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else { return false }
-        return true
+        guard block.replacementAllowed == true, let data = block.replacementPNG else { return false }
+        if block.textStyle != nil { return block.verifiedOpenPNG == data }
+        return OCRBlock.validPatch(data)
     }
 }
 
@@ -126,7 +151,7 @@ private final class PageTranslationJob: @unchecked Sendable {
 
     private var geometry: OCRPage?
     private var final = false
-    private var readyPatches: Set<String>?
+    private var readyPatches: [String: Data]?
     private struct Batch {
         let ids: Set<String>
         var translation: PageTranslation?
@@ -134,6 +159,10 @@ private final class PageTranslationJob: @unchecked Sendable {
     }
     private var batches: [Batch] = []
     private var error: Error?
+    private var splitFailure: Error?
+    private var hasConfirmedBatch: Bool {
+        batches.contains { $0.completed && ($0.translation?.translatedCount ?? 0) > 0 }
+    }
     private var ocrTime = 0.0
     private var ocrCompletion: Double?
     private var translationBegan: Date?
@@ -150,7 +179,19 @@ private final class PageTranslationJob: @unchecked Sendable {
 
     func accept(_ input: OCRPage, final: Bool) -> (request: OCRPage, page: OCRPage, batch: Int)? {
         let page = TranslationPipeline.applyingCorrections(input, corrections: corrections)
-        let ready = final || !renderPatches ? nil : Set(page.blocks.filter(TranslationPipeline.earlyPatchIsReady).map(\.id))
+        // Cumulative patch messages do not require re-decoding all closed
+        // balloons. The open-artwork authorization is checked on every handoff.
+        var ready: [String: Data]?
+        if !final && renderPatches {
+            let prior = lock.withLock { readyPatches }
+            ready = [:]
+            for block in page.blocks where block.replacementAllowed == true {
+                guard let data = block.replacementPNG else { continue }
+                if (block.textStyle == nil && prior?[block.id] == data) || TranslationPipeline.earlyPatchIsReady(block) {
+                    ready?[block.id] = data
+                }
+            }
+        }
         return lock.withLock {
             guard error == nil, !runner.isCancelled, !self.final else { return nil }
             let previous = geometry
@@ -184,8 +225,8 @@ private final class PageTranslationJob: @unchecked Sendable {
             let newText = previous == nil || previous?.pendingRegions != nil
             if newText && page.pendingRegions == nil { ocrTime = max(0, elapsed - captureTime) }
             if final { ocrCompletion = elapsed }
-            publish(geometryChanged: true)
-            guard newText else { return nil }
+            publish(geometryChanged: newText || final)
+            guard newText, !batches.contains(where: { $0.translation?.pauseReason != nil }) else { return nil }
             let sent = batches.first?.ids ?? []
             let requested = page.blocks.filter { !sent.contains($0.id) && TranslationPipeline.correction(for: $0, in: corrections) == nil }
             guard !requested.isEmpty else { return nil }
@@ -201,6 +242,9 @@ private final class PageTranslationJob: @unchecked Sendable {
         return PageTimings(ocr: ocrTime, codex: translationTime, firstResult: firstResult,
                            capture: captureTime, firstRequest: translationBegan?.timeIntervalSince(began),
                            ocrCompletion: ocrCompletion, translationBatches: batches.count,
+                           codexRequests: runner.codexRequests,
+                           firstSent: runner.firstRequestAt?.timeIntervalSince(began),
+                           firstReply: runner.firstTranslationAt?.timeIntervalSince(began),
                            ocrStages: geometry?.stages, ocrRegions: geometry?.regions)
     }
 
@@ -212,7 +256,7 @@ private final class PageTranslationJob: @unchecked Sendable {
             }
         }
         let dialogues = page.blocks.compactMap { block -> Dialogue? in
-            let ready = !visibleOnly || (readyPatches?.contains(block.id) ?? true)
+            let ready = !visibleOnly || readyPatches == nil || readyPatches?[block.id] != nil
             if let manual = TranslationPipeline.correction(for: block, in: corrections) {
                 var rebound = TranslationPipeline.bindCorrection(manual, to: block)
                 if !ready { rebound.replacementAllowed = false }
@@ -221,17 +265,24 @@ private final class PageTranslationJob: @unchecked Sendable {
             guard ready, let value = byID[block.id], value.original == block.text else { return nil }
             return Dialogue.recognized(block, text: value.translation)
         }
-        let notes = batches.compactMap { $0.translation?.notes }.filter { !$0.isEmpty }.joined(separator: "\n")
+        var notes = batches.compactMap { $0.translation?.notes }.filter { !$0.isEmpty }
+        var pauseReason = batches.compactMap { $0.translation?.pauseReason }.first
+        if let splitFailure {
+            notes.append(splitFailure.localizedDescription)
+            if (splitFailure as? AppError)?.needsUserAction == true { pauseReason = splitFailure.localizedDescription }
+        }
         return PageTranslation(summary: batches.first?.translation?.summary ?? "", dialogues: dialogues,
-            notes: notes, skippedCount: page.skippedCount + (page.pendingRegions ?? 0) + page.blocks.count - dialogues.count,
-            ocrSkippedCount: page.skippedCount)
+            notes: notes.joined(separator: "\n"), skippedCount: page.skippedCount + (page.pendingRegions ?? 0) + page.blocks.count - dialogues.count,
+            ocrSkippedCount: page.skippedCount, pauseReason: pauseReason)
     }
 
     private func publish(geometryChanged: Bool = false) {
         guard !runner.isCancelled, let geometry else { return }
         let page = resultPage(geometry, visibleOnly: true)
         guard hasPublished || !page.dialogues.isEmpty else { return }
-        let words = page.dialogues.flatMap { [$0.location, $0.translation] }
+        // A new mask for a saved edit can make it drawable without changing
+        // its text. Repairs for untranslated regions need no AppKit relayout.
+        let words = page.dialogues.flatMap { [$0.location, $0.translation, $0.replacementAllowed == false ? "0" : "1"] }
         guard geometryChanged || words != lastVisible else { return }
         hasPublished = true; lastVisible = words
         if firstResult == nil, page.dialogues.contains(where: {
@@ -261,7 +312,18 @@ private final class PageTranslationJob: @unchecked Sendable {
                 publish()
                 return false
             case .failure(let failure):
-                if error == nil, !(failure is CancellationError) { error = failure }
+                if failure is CancellationError { return true }
+                guard error == nil, !runner.isCancelled else { return false }
+                // Retract this stream. A sibling may have finished already, or
+                // still be waiting for OCR. Never launch more work after denial.
+                batches[batch].translation = nil
+                let split = batches.count > 1 || geometry?.pendingRegions != nil
+                if split && (hasConfirmedBatch || (failure as? AppError)?.needsUserAction != true) {
+                    splitFailure = failure
+                    publish()
+                    return false
+                }
+                error = failure
                 return true
             }
         }
@@ -270,6 +332,7 @@ private final class PageTranslationJob: @unchecked Sendable {
     func result() throws -> (PageTranslation, PageTimings, OCRPage) {
         try lock.withLock {
             if let error { throw error }
+            if let splitFailure, !hasConfirmedBatch { throw splitFailure }
             guard final, let geometry else { throw AppError.message("识字结果不完整。") }
             return (resultPage(geometry, visibleOnly: false), timing(), geometry)
         }

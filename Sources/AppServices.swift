@@ -4,7 +4,10 @@ import Foundation
 
 enum OCRInstallation {
     static var root: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Shiori/OCR") }
-    static var isReady: Bool { LocalOCR.componentsInstalled(at: root) }
+    static var isReady: Bool { isReady(at: root) }
+    static func isReady(at directory: URL) -> Bool {
+        LocalOCR.componentsInstalled(at: directory) && !LocalOCR.verificationPending(at: directory)
+    }
     static func install(resources: URL, runner: CommandRunner, progress: @escaping (String) -> Void) throws {
         let result = try runner.run(executable: URL(fileURLWithPath: "/bin/zsh"),
             arguments: [resources.appendingPathComponent("install_ocr.sh").path], directory: resources,
@@ -60,7 +63,10 @@ struct AppRelease: Codable {
     let prerelease: Bool
     let html_url: URL
     let assets: [Asset]
-    var archive: Asset? { assets.first { $0.name == "Shiori-\(tag_name.hasPrefix("v") ? String(tag_name.dropFirst()) : tag_name)-macOS-arm64.zip" } }
+    var version: String { tag_name.hasPrefix("v") ? String(tag_name.dropFirst()) : tag_name }
+    // 1.x deletes its backup before launch. Keep receipt-aware updates out of
+    // that updater's exact filename match. The first upgrade uses the DMG.
+    var archive: Asset? { assets.first { $0.name == "Shiori-\(version)-macOS-arm64-v2.zip" } }
     var checksums: Asset? { assets.first { $0.name == "SHA256SUMS" } }
     static func allowed(_ url: URL) -> Bool {
         url.scheme == "https" && url.host == "github.com" && url.user == nil && url.password == nil
@@ -69,6 +75,44 @@ struct AppRelease: Codable {
 }
 
 enum AppUpdater {
+    // Both the worker and its UI completion retain this download. If either
+    // gives up before zsh takes over (including a closed panel), clean up
+    // only the directory created by this instance.
+    final class Download {
+        let support: URL
+        let folder: URL
+        private var handedOff = false
+
+        init(support: URL) throws {
+            let updates = support.appendingPathComponent("Updates")
+            let folder = updates.appendingPathComponent(UUID().uuidString)
+            let files = FileManager.default
+            try files.createDirectory(at: updates, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            self.support = support
+            self.folder = folder
+        }
+
+        func handOff(to helper: Process) throws {
+            try helper.run()
+            handedOff = true
+        }
+
+        deinit {
+            if !handedOff { try? FileManager.default.removeItem(at: folder) }
+        }
+    }
+
+    // Only an update launch has a transaction ID. The helper waits for this
+    // process, not an earlier build or an unrelated instance, to reach AppKit.
+    static func confirmLaunch(arguments: [String] = CommandLine.arguments, support: URL? = nil) {
+        guard let index = arguments.firstIndex(of: "--shiori-update"), index + 1 < arguments.count,
+              let transaction = UUID(uuidString: arguments[index + 1]),
+              let root = support ?? (try? AppStorage.directory()) else { return }
+        let receipt = root.appendingPathComponent("Updates").appendingPathComponent(transaction.uuidString)
+            .appendingPathComponent("launch.pid")
+        try? String(ProcessInfo.processInfo.processIdentifier).write(to: receipt, atomically: true, encoding: .utf8)
+    }
     static func fetch(_ url: URL, runner: CommandRunner) throws -> Data {
         let settings = URLSessionConfiguration.ephemeral
         settings.timeoutIntervalForRequest = 20; settings.timeoutIntervalForResource = 120
@@ -97,10 +141,15 @@ enum AppUpdater {
     static func latest(runner: CommandRunner) throws -> AppRelease {
         let data = try fetch(URL(string: "https://api.github.com/repos/pujx233/Shiori/releases/latest")!, runner: runner)
         let release = try JSONDecoder().decode(AppRelease.self, from: data)
-        guard !release.draft, !release.prerelease, ReleaseVersion(release.tag_name) != nil,
-              let archive = release.archive, let checksums = release.checksums,
-              AppRelease.allowed(archive.browser_download_url), AppRelease.allowed(checksums.browser_download_url) else {
+        guard !release.draft, !release.prerelease, let remote = ReleaseVersion(release.tag_name) else {
             throw AppError.message("发行信息不完整，请打开 GitHub 发布页查看。")
+        }
+        // A local test build can be newer than the latest public 1.x release.
+        if let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           let installed = ReleaseVersion(current), remote <= installed { return release }
+        guard let archive = release.archive, let checksums = release.checksums,
+              AppRelease.allowed(archive.browser_download_url), AppRelease.allowed(checksums.browser_download_url) else {
+            throw AppError.message("此版本没有可用的更新包，请从 GitHub 发布页下载 DMG。")
         }
         return release
     }
@@ -113,19 +162,13 @@ enum AppUpdater {
         }
         guard matching else { throw AppError.message("下载文件校验不一致，请重新下载。") }
     }
-    static func prepare(_ release: AppRelease, resources: URL, runner: CommandRunner,
+    static func prepare(_ release: AppRelease, download: Download, runner: CommandRunner,
                         progress: @escaping (String) -> Void) throws -> URL {
         guard let asset = release.archive, let manifest = release.checksums,
               AppRelease.allowed(asset.browser_download_url), AppRelease.allowed(manifest.browser_download_url) else {
             throw AppError.message("更新下载地址无效。")
         }
-        let support = try AppStorage.directory()
-        let updates = support.appendingPathComponent("Updates")
-        try FileManager.default.createDirectory(at: updates, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let folder = updates.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var keep = false
-        defer { if !keep { try? FileManager.default.removeItem(at: folder) } }
+        let folder = download.folder
         progress("正在下载安装包…")
         let archive = try fetch(asset.browser_download_url, runner: runner)
         let checksums = try fetch(manifest.browser_download_url, runner: runner)
@@ -147,23 +190,44 @@ enum AppUpdater {
         }
         let unpack = folder.appendingPathComponent("unpacked")
         let result = try runner.run(executable: URL(fileURLWithPath: "/usr/bin/ditto"), arguments: ["-x", "-k", zip.path, unpack.path], directory: folder)
-        let version = release.tag_name.hasPrefix("v") ? String(release.tag_name.dropFirst()) : release.tag_name
-        let app = unpack.appendingPathComponent("Shiori-\(version)/Shiori.app")
-        guard result.status == 0, app.resolvingSymlinksInPath().path.hasPrefix(unpack.path + "/"),
-              let data = try? Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
+        let app = unpack.appendingPathComponent("Shiori-\(release.version)/Shiori.app")
+        guard result.status == 0, app.resolvingSymlinksInPath().path.hasPrefix(unpack.resolvingSymlinksInPath().path + "/") else {
+            throw AppError.message("无法解压更新包。")
+        }
+        try validatePackage(app, version: release.version, currentApp: Bundle.main.bundleURL, runner: runner)
+        return app
+    }
+
+    // Check before shutting down the installed app. Launching the executable
+    // directly for the PID receipt does not go through Launch Services.
+    static func validatePackage(_ app: URL, version: String, currentApp: URL, runner: CommandRunner,
+                                system: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) throws {
+        let folder = app.deletingLastPathComponent()
+        guard let data = try? Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
               let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               info["CFBundleIdentifier"] as? String == "local.sai.Shiori",
+              info["CFBundleExecutable"] as? String == "Shiori",
               info["CFBundleShortVersionString"] as? String == version else { throw AppError.message("安装包身份或版本不正确。") }
+        guard let minimum = info["LSMinimumSystemVersion"] as? String, let required = ReleaseVersion(minimum),
+              let running = ReleaseVersion("\(system.majorVersion).\(system.minorVersion).\(system.patchVersion)") else {
+            throw AppError.message("安装包未注明支持的 macOS 版本。")
+        }
+        guard running >= required else { throw AppError.message("此版本需要 macOS \(minimum) 或更高版本。") }
+        for path in ["MacOS/Shiori", "Helpers/ShioriReader", "Helpers/ShioriVision", "Helpers/ShioriUV"] {
+            let binary = app.appendingPathComponent("Contents/" + path)
+            guard (try? binary.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  FileManager.default.isExecutableFile(atPath: binary.path) else {
+                throw AppError.message("安装包缺少可执行组件：" + path)
+            }
+        }
         let verify = try runner.run(executable: URL(fileURLWithPath: "/usr/bin/codesign"), arguments: ["--verify", "--deep", "--strict", app.path], directory: folder)
         guard verify.status == 0 else { throw AppError.message("更新签名校验失败。") }
         func identity(_ path: URL) throws -> String? {
             let result = try runner.run(executable: URL(fileURLWithPath: "/usr/bin/codesign"), arguments: ["-d", "-r-", path.path], directory: folder)
             return String(decoding: result.stdout + result.stderr, as: UTF8.self).components(separatedBy: .newlines).first { $0.hasPrefix("designated =>") }
         }
-        guard let current = try identity(Bundle.main.bundleURL), current == (try identity(app)) else {
+        guard let current = try identity(currentApp), current == (try identity(app)) else {
             throw AppError.message("更新签名与当前版本不同。请打开 GitHub 发布页手动安装。")
         }
-        keep = true
-        return app
     }
 }

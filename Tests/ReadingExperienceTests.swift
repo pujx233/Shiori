@@ -31,6 +31,22 @@ struct ReadingExperienceTests {
         let sameBook = try restarted.resolve(context: "reader|book-a/chapter-2", title: "另一章")
         try check(sameBook == a, "choosing a saved work carries names and style across chapters and app restarts")
         try check(restarted.profile(id: b.id)?.terms.isEmpty == true, "another work never inherits the current glossary")
+        let blocked = folder.appendingPathComponent("blocked")
+        let unavailable = try WorkProfileStore(directory: blocked)
+        let stored = try unavailable.resolve(context: "A", title: "same")
+        let secondProfile = try unavailable.resolve(context: "B", title: "same")
+        try check(unavailable.profiles.map(\.id) == [stored.id, secondProfile.id].sorted(),
+                  "same-title works have a stable order in storage and in the picker")
+        try FileManager.default.moveItem(at: blocked, to: folder.appendingPathComponent("backup"))
+        try Data().write(to: blocked)
+        var changed = stored
+        changed.style = "unsaved"
+        var failures = 0
+        do { try unavailable.save(changed, context: "B") } catch { failures += 1 }
+        do { _ = try unavailable.resolve(context: "C", title: "unwritten") } catch { failures += 1 }
+        let mapped = try unavailable.resolve(context: "B", title: "same")
+        try check(failures == 2 && mapped == secondProfile && unavailable.profile(id: stored.id) == stored
+                  && unavailable.profiles.count == 2, "failed writes cannot change active terms or reassign the current work")
         let gridWords = try WorkProfile.validatedTerms([WorkTerm(source: " x = y ", translation: "关系"), WorkTerm(source: "", translation: " ")])
         try check(gridWords == [WorkTerm(source: "x = y", translation: "关系")], "table editing keeps literal equals signs and ignores a completely empty new row")
         var incompleteGrid = false
@@ -66,11 +82,15 @@ struct ReadingExperienceTests {
         let originalPage = PageTranslation(summary: "", dialogues: [original], notes: "")
         let correctedPage = PageTranslation(summary: "", dialogues: [manual], notes: "")
         var history = CorrectionHistory()
-        history.record(CorrectionSnapshot(translation: originalPage, profile: b), page: "page-a")
-        let undo = history.undo(current: CorrectionSnapshot(translation: correctedPage, profile: a), page: "page-a")
-        try check(undo?.translation.dialogues.first?.translation == "葵" && undo?.profile == b, "undo restores both the dialogue and learned work vocabulary")
+        let originalOCR = OCRPage(blocks: [try BubbleCorrection.block(from: original)], skippedCount: 1, elapsed: 0)
+        let updatedOCR = OCRPage(blocks: [try BubbleCorrection.block(from: manual)], skippedCount: 0, elapsed: 0)
+        history.record(CorrectionSnapshot(translation: originalPage, recognition: originalOCR), page: "page-a")
+        let undo = history.undo(current: CorrectionSnapshot(translation: correctedPage, recognition: updatedOCR), page: "page-a")
+        try check(undo?.translation.dialogues.first?.translation == "葵" && undo?.recognition?.skippedCount == 1,
+                  "undo restores the dialogue and the matching recognition snapshot")
         let redo = history.redo(current: undo!, page: "page-a")
-        try check(redo?.translation.dialogues.first?.translation == "葵酱" && redo?.profile == a, "redo restores the saved correction and vocabulary together")
+        try check(redo?.translation.dialogues.first?.translation == "葵酱" && redo?.recognition?.skippedCount == 0,
+                  "redo restores the correction with its updated recognition snapshot")
         history.select("page-b")
         try check(!history.canUndo && history.undo(current: undo!, page: "page-b") == nil, "page turns cannot apply an undo to another page")
 

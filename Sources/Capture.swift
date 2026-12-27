@@ -320,7 +320,10 @@ final class ReaderCapture {
                 throw ReadingScopeError.changed
             }
         }
-        topInset = 0
+        // Keda's macOS title bar is part of its ScreenCaptureKit window.
+        // Keep the original pixels and digest for existing correction records.
+        let fullscreen = NSScreen.screens.contains { $0.frame.size == frame.size }
+        topInset = source?.identity == "com.xiaogd.kedamanga" && !fullscreen ? 32 : 0
         if readingScope == nil { readingScope = ReadingScope(windowID: window.windowID, documentURL: documentURL) }
         let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], window.windowID) as? [[String: Any]])?.first
         windowTitle = info?[kCGWindowName as String] as? String ?? window.title ?? source?.title ?? "漫画"
@@ -355,6 +358,10 @@ final class ReaderCapture {
 
     static func visibleWindowID(processID: pid_t) -> CGWindowID? {
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        return visibleWindowID(processID: processID, windows: windows)
+    }
+
+    static func visibleWindowID(processID: pid_t, windows: [[String: Any]]) -> CGWindowID? {
         let front = windows.first {
             guard ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == processID,
                   ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,

@@ -73,7 +73,7 @@ struct TranslationText {
 }
 
 struct Dialogue: Codable {
-    let location: String
+    var location: String
     let original: String
     let translation: String
     var bounds: DialogueBounds? = nil
@@ -90,6 +90,12 @@ struct Dialogue: Codable {
     var userEdited: Bool? = nil
     var correctionEngine: String? = nil
 
+    // A stable, disjoint namespace for rectangles supplied by the reader.
+    var isSelection: Bool { location.hasPrefix("selection:") }
+    var hasTranslationText: Bool {
+        let reading = TranslationText(translation)
+        return !reading.text.isEmpty && (reading.gaps.isEmpty || reading.hasReadableText)
+    }
     var needsReview: Bool { userRestoredOriginal != true && (preserveOriginal == true || !(uncertainRanges ?? []).isEmpty) }
 
     static func recognized(_ block: OCRBlock, text: String) -> Dialogue {
@@ -124,12 +130,18 @@ struct PageTranslation: Codable {
     let notes: String
     var skippedCount: Int = 0
     var ocrSkippedCount: Int? = nil
+    // A service interruption belongs to the live request, never to a saved page.
+    var pauseReason: String? = nil
+    private enum CodingKeys: String, CodingKey { case summary, dialogues, notes, skippedCount, ocrSkippedCount }
 
     var untranslatedCount: Int { max(0, skippedCount - (ocrSkippedCount ?? 0)) }
     var unclearCount: Int { dialogues.filter(\.needsReview).count }
     var preservedCount: Int { dialogues.filter { $0.preserveOriginal == true }.count }
     var translatedCount: Int { dialogues.count - preservedCount }
     var pendingCount: Int { skippedCount + unclearCount }
+    var copyText: String {
+        dialogues.filter(\.hasTranslationText).map(\.translation).joined(separator: "\n\n")
+    }
 }
 
 struct ModelInfo: Codable {
@@ -149,7 +161,7 @@ struct TranslationOptions: Codable, Equatable {
     var model: String
     var effort: String
     // Increment when the prompt, OCR grouping or reading-order rules change.
-    var promptVersion = 18
+    var promptVersion = 20
     var context = ""
     var guidance = ""
     var terms: [WorkTerm] = []
@@ -157,7 +169,7 @@ struct TranslationOptions: Codable, Equatable {
     // Delivery speed is a per-request preference. It must never invalidate
     // a cached translation or propagate via decoded page history.
     var fast = false
-    init(model: String, effort: String, promptVersion: Int = 18, context: String = "", provider: TranslationProvider = .codex) {
+    init(model: String, effort: String, promptVersion: Int = 20, context: String = "", provider: TranslationProvider = .codex) {
         self.model = model; self.effort = effort; self.promptVersion = promptVersion
         self.context = context; self.provider = provider
     }
@@ -239,6 +251,44 @@ struct CapturedPage {
         changedTiles(from: other).isEmpty
     }
 
+    // Chrome can round a few colour components differently on a return
+    // visit. Only reuse that frame after checking every visible channel.
+    // Keep the exact digest for correction files and all other callers.
+    func repeatsCapture(_ other: CapturedPage) -> Bool {
+        guard displaySize == other.displaySize, contentRect == other.contentRect else { return false }
+        if digest == other.digest { return true }
+        guard hasSameContent(as: other) else { return false }
+        // Cropped screen images can still reference a full-window backing
+        // store with different strides, alpha packing and unused row bytes.
+        // Compare a normalized copy of the visible rectangle only.
+        let w = image.width, h = image.height
+        let color = image.colorSpace?.model == .rgb ? image.colorSpace! : CGColorSpaceCreateDeviceRGB()
+        func normalized(_ source: CGImage) -> CGContext? {
+            guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 4*w,
+                                          space: color, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return nil }
+            context.setBlendMode(.copy)
+            context.draw(source, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return context
+        }
+        guard let left = normalized(image), let right = normalized(other.image),
+              let a = left.data?.assumingMemoryBound(to: UInt8.self),
+              let b = right.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+        return withExtendedLifetime((left, right)) {
+            let width = w * 4
+            var remaining = width * h / 100
+            for y in 0..<h {
+                let row = a + y * width, prior = b + y * width
+                if memcmp(row, prior, width) == 0 { continue }
+                for x in 0..<width where row[x] != prior[x] {
+                    guard remaining > 0, abs(Int(row[x]) - Int(prior[x])) == 1 else { return false }
+                    remaining -= 1
+                }
+            }
+            return true
+        }
+    }
+
     func matchesProbe(_ other: CapturedPage) -> Bool {
         guard displaySize == other.displaySize else { return false }
         // Cropping rounds inward at each screenshot resolution. The same
@@ -305,6 +355,7 @@ struct CapturedPage {
 struct PageTracker {
     private(set) var current: CapturedPage?
     private var candidate: CapturedPage?
+    private var previousFullPage: CapturedPage?
     private var submitted: String?
 
     private(set) var isSettling = false
@@ -332,9 +383,20 @@ struct PageTracker {
         return nil
     }
     mutating func adopt(_ page: CapturedPage) { current = page; candidate = nil; isSettling = false }
+    // Full captures have already passed the separate probe tracker's
+    // settling check. Match only the last two frames of this reading session.
+    func matchingCapture(_ page: CapturedPage) -> CapturedPage {
+        if let current, page.repeatsCapture(current) { return current }
+        if let previousFullPage, page.repeatsCapture(previousFullPage) { return previousFullPage }
+        return page
+    }
+    mutating func adoptFullPage(_ page: CapturedPage) {
+        if current?.digest != page.digest { previousFullPage = current }
+        adopt(page)
+    }
     mutating func markSubmitted(_ digest: String) { submitted = digest }
     mutating func release(_ digest: String) { if submitted == digest { submitted = nil } }
-    mutating func reset() { current = nil; candidate = nil; submitted = nil; isSettling = false }
+    mutating func reset() { self = PageTracker() }
 }
 
 enum PageProcessingState {
@@ -344,6 +406,10 @@ enum PageProcessingState {
 struct PageKey: Equatable {
     let digest: String
     let options: TranslationOptions
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.digest == rhs.digest && lhs.options.context == rhs.options.context && lhs.options == rhs.options
+    }
 }
 
 struct PageResult {
@@ -357,6 +423,22 @@ struct PageResult {
     var review: OCRReview = .complete
     var state: PageProcessingState = .complete
     var recognition: OCRPage? = nil
+    var drawing: PageDrawing? = nil
+
+    @MainActor var diagnosticTimings: [String: Any] {
+        var values = timings?.diagnosticState ?? [:]
+        guard let drawing else { return values }
+        values["firstDraw"] = drawing.firstDraw
+        if let recognition {
+            // Preserve gaps. A caption drawn early cannot take the place of a
+            // missing or unrenderable opening balloon in reading order.
+            values["drawSecondsByRegion"] = recognition.correctionBlocks.map { block -> Any in
+                if let seconds = drawing.draws[block.id] { return seconds }
+                return NSNull()
+            }
+        }
+        return values
+    }
 
     var isReusable: Bool {
         state == .complete && review == .complete && recognition?.pendingRegions == nil && translation.untranslatedCount == 0
@@ -370,6 +452,20 @@ struct PageResult {
               (state == .interrupted && translation.untranslatedCount > 0)
                 || (isReusable && textOnly == true) else { return nil }
         return translation
+    }
+}
+
+// Previews and the final frame share the same clock for one live submission.
+@MainActor
+final class PageDrawing {
+    private let began: Date
+    private(set) var draws: [String: Double] = [:]
+    var firstDraw: Double? { draws.values.min() }
+
+    init(began: Date) { self.began = began }
+    func record(_ ids: [String], at date: Date = Date()) {
+        let elapsed = date.timeIntervalSince(began)
+        for id in ids where draws[id] == nil { draws[id] = elapsed }
     }
 }
 
@@ -394,6 +490,12 @@ struct RecentPages<Key: Equatable, Value> {
     mutating func remove(_ key: Key) { pages.removeAll { $0.key == key } }
 }
 
+extension RecentPages where Key == PageKey {
+    mutating func invalidateCorrections(for key: PageKey) {
+        pages.removeAll { $0.key.digest == key.digest && $0.key.options.context == key.options.context }
+    }
+}
+
 struct PageTimings: Codable {
     let ocr: Double
     let codex: Double
@@ -402,15 +504,21 @@ struct PageTimings: Codable {
     var firstRequest: Double? = nil
     var ocrCompletion: Double? = nil
     var translationBatches: Int? = nil
+    var codexRequests: Int? = nil
+    var firstSent: Double? = nil
+    var firstReply: Double? = nil
     var ocrStages: OCRStageTimings? = nil
     var ocrRegions: OCRRegionCounts? = nil
     var diagnosticState: [String: Any] {
         var values: [String: Any] = ["ocr": ocr, "codex": codex]
         if let capture { values["capture"] = capture }
         if let firstRequest { values["firstRequest"] = firstRequest }
+        if let firstSent { values["firstSent"] = firstSent }
+        if let firstReply { values["firstReply"] = firstReply }
         if let ocrCompletion { values["ocrCompletion"] = ocrCompletion }
         if let firstResult { values["firstResult"] = firstResult }
         if let translationBatches { values["translationBatches"] = translationBatches }
+        if let codexRequests { values["codexRequests"] = codexRequests }
         if let ocrRegions { values["ocrRegions"] = ocrRegions.diagnosticState }
         if let stages = ocrStages {
             values["ocrStages"] = ["detection": stages.detection, "recognition": stages.recognition,
@@ -503,6 +611,27 @@ struct CommandResult { let status: Int32; let stdout: Data; let stderr: Data }
 // File-backed output avoids pipe deadlocks on large model catalogs and JSON event streams.
 final class CommandRunner: @unchecked Sendable {
     private let lock = NSLock()
+    private var sentTurns = 0
+    private var firstSend: Date?
+    private var firstAnswer: Date?
+    var codexRequests: Int { lock.withLock { sentTurns } }
+    var firstRequestAt: Date? { lock.withLock { firstSend } }
+    var firstTranslationAt: Date? { lock.withLock { firstAnswer } }
+
+    // Split batches can arrive on two different queues. Capture the time
+    // before acquiring the lock so an out-of-order callback cannot skew it.
+    func recordRequest(_ provider: TranslationProvider, at date: Date = Date()) {
+        lock.withLock {
+            if provider == .codex { sentTurns += 1 }
+            firstSend = min(firstSend ?? date, date)
+        }
+    }
+    func recordTranslation(at date: Date = Date()) {
+        lock.withLock {
+            guard !cancelled else { return }
+            firstAnswer = min(firstAnswer ?? date, date)
+        }
+    }
     private var process: Process?
     private var cancelled = false
     private var cancellationHandlers: [UUID: () -> Void] = [:]
@@ -646,6 +775,20 @@ final class CodexClient: Sendable {
     func prepare() throws { try session.prepare() }
     func prepareOpening() throws { try openingSession.prepare() }
 
+    func prepareOpening(runner: CommandRunner) -> () -> Void {
+        openingSession.schedulePreparation(for: runner) { [openingSession] worker in
+            try? openingSession.prepareTransport(worker: worker)
+        }
+    }
+
+    func preparePage(options: TranslationOptions, runner: CommandRunner) -> () -> Void {
+        session.schedulePreparation(for: runner) { [session, resources] worker in
+            guard let instructions = try? String(contentsOf: resources.appendingPathComponent("translator.txt"),
+                                                 encoding: .utf8) else { return }
+            session.preparePage(instructions: instructions, options: options, runner: runner, worker: worker)
+        }
+    }
+
     func verifyLogin(runner: CommandRunner = CommandRunner()) throws {
         let r = try runner.run(executable: executable, arguments: ["--no-daemon", "login", "status"], directory: workspace, timeout: 20)
         let text = String(decoding: r.stdout + r.stderr, as: UTF8.self)
@@ -658,18 +801,22 @@ final class CodexClient: Sendable {
         try session.models()
     }
 
-    func remember(page: PageTranslation, options: TranslationOptions) {
-        memory.remember(page, scope: options.readingScope)
+    func remember(page: PageTranslation, options: TranslationOptions, pageDigest: String) {
+        memory.remember(page, digest: pageDigest, options: options)
+    }
+
+    func forget(pageDigest: String, options: TranslationOptions) {
+        memory.forget(digest: pageDigest, context: options.context)
     }
 
     func translate(ocr: OCRPage, options: TranslationOptions, runner: CommandRunner,
-                   seed: PageTranslation? = nil, pageContext: OCRPage? = nil,
+                   seed: PageTranslation? = nil, pageContext: OCRPage? = nil, pageDigest: String? = nil,
                    progress: @escaping (String) -> Void = { _ in },
                    preview: ((PageTranslation) -> Void)? = nil) throws -> (PageTranslation, Double) {
         try runner.checkCancellation()
         let instructions = try String(contentsOf: resources.appendingPathComponent("translator.txt"), encoding: .utf8)
         let began = Date()
-        var accepted: [String: Dialogue] = [:], notes = ""
+        var accepted: [String: Dialogue] = [:], notes = "", pauseReason: String?
         if let seed {
             for block in ocr.blocks {
                 if let old = seed.dialogues.first(where: { $0.location == block.id && $0.original == block.text }),
@@ -684,9 +831,13 @@ final class CodexClient: Sendable {
             var visible = accepted
             for item in preview { visible[item.location] = item }
             return PageTranslation(summary: "", dialogues: ocr.blocks.compactMap { visible[$0.id] }, notes: notes,
-                                   skippedCount: ocr.skippedCount + ocr.blocks.count - visible.count, ocrSkippedCount: ocr.skippedCount)
+                                   skippedCount: ocr.skippedCount + ocr.blocks.count - visible.count,
+                                   ocrSkippedCount: ocr.skippedCount, pauseReason: pauseReason)
         }
-        let history = memory.context(scope: options.readingScope, excluding: ocr.blocks.map(\.text))
+        // A single-bubble edit or split request contains only part of the current
+        // page. Its old translation must never be presented as a previous page.
+        let history = memory.context(scope: options.readingScope, excluding: pageDigest,
+                                     sources: (pageContext ?? ocr).blocks.map(\.text))
         func request(_ blocks: [OCRBlock], repair: Bool) throws -> TranslationReply {
             struct Input: Encodable { let id: String?; let text: String; let kind: String?; let readingHint: String?; let uncertainFragments: [String]? }
             // The transport sorts object keys. Pad to keep reading order across 9/10.
@@ -709,14 +860,14 @@ final class CodexClient: Sendable {
                                as: UTF8.self)
             var prompt = "逐条翻译为简体中文。按给定 ID 顺序返回，每个 ID 对应一个气泡。\n"
             if !options.guidance.isEmpty { prompt += "本作品的翻译习惯：\n" + options.guidance + "\n" }
-            let sourceText = (pageContext ?? ocr).blocks.map(\.text).joined(separator: "\n")
+            let requested = Set(stableIDs.values)
+            let reference = (pageContext ?? ocr).blocks.filter { !requested.contains($0.id) }
+            let sourceText = (reference + blocks).map(\.text).joined(separator: "\n")
             let matchedTerms = options.terms.filter { sourceText.contains($0.source) }
             if !matchedTerms.isEmpty {
                 prompt += "本作品已确认的用词：\n" + matchedTerms.map { $0.source + " → " + $0.translation }.joined(separator: "\n") + "\n"
             }
             if !history.isEmpty { prompt += "前页文字，仅用于人名和语气参考：\n" + history + "\n" }
-            let requested = Set(stableIDs.values)
-            let reference = (pageContext ?? ocr).blocks.filter { !requested.contains($0.id) }
             if !reference.isEmpty {
                 let context = String(decoding: try JSONEncoder().encode(reference.map { inputBlock($0) }), as: UTF8.self)
                 prompt += "本页其他文字仅供理解，不要翻译这些文字：" + context + "\n"
@@ -730,8 +881,11 @@ final class CodexClient: Sendable {
             let reply = try activeSession.translate(prompt: prompt, instructions: instructions, schema: schema,
                                          options: options, runner: runner) { text in
                 try runner.checkCancellation()
-                guard let preview, let wireReply = TranslationStream.reply(text),
+                guard preview != nil || runner.firstTranslationAt == nil,
+                      let wireReply = TranslationStream.reply(text),
                       let partial = try? bindIDs(wireReply).resolve(ocr: subset, allowIncomplete: true) else { return }
+                if partial.translatedCount > 0 { runner.recordTranslation() }
+                guard let preview else { return }
                 // Streamed text is provisional even while repairing an existing
                 // translation. Only the validated final reply can change accepted.
                 let fingerprint = partial.dialogues.flatMap { [$0.location, $0.translation] }
@@ -740,7 +894,12 @@ final class CodexClient: Sendable {
                     preview(page(overriding: partial.dialogues))
                 }
             }
-            return try bindIDs(reply)
+            let bound = try bindIDs(reply)
+            if runner.firstTranslationAt == nil,
+               let resolved = try? bound.resolve(ocr: subset, allowIncomplete: true), resolved.translatedCount > 0 {
+                runner.recordTranslation()
+            }
+            return bound
         }
         var wanted = ocr.blocks.filter { accepted[$0.id] == nil }
         if !accepted.isEmpty { preview?(page()) }
@@ -753,7 +912,9 @@ final class CodexClient: Sendable {
             // One repair pass, including the preceding bubble when text has migrated between IDs.
             var repairIDs = Set(wanted.filter { accepted[$0.id] == nil }.map(\.id))
             for (index, block) in ocr.blocks.enumerated() where repairIDs.contains(block.id) && index > 0 {
-                if reply.translations.contains(where: { $0.id == block.id && !Self.hasWords($0.text) }) {
+                if reply.translations.contains(where: {
+                    $0.id == block.id && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !Self.hasWords($0.text)
+                }) {
                     repairIDs.insert(ocr.blocks[index-1].id)
                 }
             }
@@ -767,7 +928,13 @@ final class CodexClient: Sendable {
                     for dialogue in fixed.dialogues { accepted[dialogue.location] = dialogue }
                     notes = fixed.notes
                 } catch is CancellationError { throw CancellationError() }
-                catch { notes = error.localizedDescription }
+                catch {
+                    if (error as? AppError)?.needsUserAction == true {
+                        guard !accepted.isEmpty else { throw error }
+                        pauseReason = error.localizedDescription
+                    }
+                    notes = error.localizedDescription
+                }
             }
         }
         try runner.checkCancellation()
@@ -785,21 +952,30 @@ final class CodexClient: Sendable {
 private final class ReadingMemory: @unchecked Sendable {
     private let lock = NSLock()
     private var scope = ""
-    private var pages: [(sources: [String], text: String)] = []
-    func context(scope: String, excluding sources: [String]) -> String {
+    private var work = ""
+    private var pages: [(digest: String, sources: [String], text: String)] = []
+    func context(scope: String, excluding digest: String?, sources: [String]) -> String {
         lock.lock(); defer { lock.unlock() }
         if self.scope != scope { self.scope = scope; pages = [] }
-        return String(pages.filter { $0.sources != sources }.map(\.text).joined(separator: "\n").suffix(1400))
+        let prior = pages.filter { $0.digest != digest && $0.sources != sources }
+        return String(prior.map(\.text).joined(separator: "\n").suffix(1400))
     }
-    func remember(_ page: PageTranslation, scope: String) {
-        guard !page.dialogues.isEmpty else { return }
+    func forget(digest: String, context: String) {
+        lock.withLock {
+            if work == context { pages.removeAll { $0.digest == digest } }
+        }
+    }
+    func remember(_ page: PageTranslation, digest: String, options: TranslationOptions) {
+        let scope = options.readingScope
         lock.lock(); defer { lock.unlock() }
         if self.scope != scope { self.scope = scope; pages = [] }
+        work = options.context
         let sources = page.dialogues.map(\.original)
-        pages.removeAll { $0.sources == sources }
-        let text = page.dialogues.filter { !$0.needsReview }.map { "\($0.original) → \($0.translation)" }.joined(separator: "\n")
+        pages.removeAll { $0.digest == digest || $0.sources == sources }
+        let text = page.dialogues.filter { !$0.needsReview && $0.preserveOriginal != true }
+            .map { "\($0.original) → \($0.translation)" }.joined(separator: "\n")
         guard !text.isEmpty else { return }
-        pages.append((sources, String(text.prefix(900))))
+        pages.append((digest, sources, String(text.prefix(900))))
         pages = Array(pages.suffix(2))
     }
 }
@@ -831,7 +1007,8 @@ struct TranslationReply: Codable {
         let expected = Set(ocr.blocks.map(\.id)), actual = items.map(\.id)
         guard Set(actual).count == actual.count, Set(actual).isSubset(of: expected),
               allowIncomplete || status != "ok" || Set(actual) == expected,
-              !items.isEmpty, items.allSatisfy({ !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+              !items.isEmpty,
+              (allowIncomplete && status == "partial") || items.allSatisfy({ !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
             throw AppError.message("译文与气泡未能对应，请重试。")
         }
         let mapped = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.text) })

@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 cd "${0:A:h}"
-APP="$PWD/build/Shiori.app"
+APP="${SHIORI_BUILD_DIR:-$PWD/build}/Shiori.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Helpers"
 # Keep Vision in its own stable executable: App/UI changes must not invalidate
 # the system's compiled recognition-model cache.
@@ -32,8 +32,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Shiori</string>
 <key>CFBundleExecutable</key><string>Shiori</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.9.0</string>
-<key>CFBundleVersion</key><string>63</string>
+<key>CFBundleShortVersionString</key><string>2.0.0</string>
+<key>CFBundleVersion</key><string>67</string>
 <key>LSUIElement</key><true/>
 <key>CFBundleIconFile</key><string>ShioriAppIcon</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>

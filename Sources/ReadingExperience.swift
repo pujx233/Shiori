@@ -33,17 +33,9 @@ struct WorkProfile: Codable, Equatable {
             .filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
-    mutating func learn(_ dialogue: Dialogue) {
-        let source = dialogue.original.trimmingCharacters(in: .whitespacesAndNewlines)
-        let target = dialogue.translation.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Short, explicitly corrected text can be a name or recurring phrase.
-        // Long sentences and uncertain OCR never become forced substitutions.
-        guard dialogue.userEdited == true, dialogue.preserveOriginal != true, !dialogue.needsReview,
-              !source.isEmpty, !target.isEmpty, source.count <= 20, target.count <= 30,
-              !source.contains("\n"), !target.contains("\n") else { return }
-        terms.removeAll { $0.source == source }
-        terms.append(WorkTerm(source: source, translation: target))
-        terms = Array(terms.suffix(100))
+    static func ordered(_ lhs: WorkProfile, _ rhs: WorkProfile) -> Bool {
+        let order = lhs.title.localizedStandardCompare(rhs.title)
+        return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
     }
 
     static func validatedTerms(_ entries: [WorkTerm]) throws -> [WorkTerm] {
@@ -91,7 +83,7 @@ final class WorkProfileStore {
         } else { state = State() }
     }
 
-    var profiles: [WorkProfile] { state.profiles.values.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending } }
+    var profiles: [WorkProfile] { state.profiles.values.sorted(by: WorkProfile.ordered) }
     private func key(_ context: String) -> String {
         SHA256.hash(data: Data(context.utf8)).map { String(format: "%02x", $0) }.joined()
     }
@@ -100,8 +92,9 @@ final class WorkProfileStore {
         let document = key(context)
         if let id = state.documents[document], let profile = state.profiles[id] { return profile }
         let profile = WorkProfile(id: "work:" + document, title: String(title.prefix(180)))
-        state.profiles[profile.id] = profile; state.documents[document] = profile.id
-        try persist()
+        var next = state
+        next.profiles[profile.id] = profile; next.documents[document] = profile.id
+        try persist(next)
         return profile
     }
 
@@ -109,14 +102,16 @@ final class WorkProfileStore {
         var value = profile
         value.title = String(value.title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180))
         guard !value.title.isEmpty else { throw AppError.message("请填写作品名称。") }
-        state.profiles[value.id] = value
-        if let context { state.documents[key(context)] = value.id }
-        try persist()
+        var next = state
+        next.profiles[value.id] = value
+        if let context { next.documents[key(context)] = value.id }
+        try persist(next)
     }
 
     func profile(id: String) -> WorkProfile? { state.profiles[id] }
-    private func persist() throws {
-        try JSONEncoder().encode(state).write(to: file, options: .atomic)
+    private func persist(_ next: State) throws {
+        try JSONEncoder().encode(next).write(to: file, options: .atomic)
+        state = next
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 }
@@ -166,7 +161,7 @@ struct GlossaryPlan {
 
 struct CorrectionSnapshot {
     let translation: PageTranslation
-    let profile: WorkProfile?
+    var recognition: OCRPage? = nil
     var textOnly: Bool? = nil
     var review: OCRReview = .complete
     var state: PageProcessingState = .complete
@@ -175,12 +170,21 @@ struct CorrectionSnapshot {
 
 struct CorrectionHistory {
     private(set) var page = ""
+    private(set) var key: PageKey?
+
+    // A whole-page undo snapshot belongs to one translation revision.
+    mutating func select(_ key: PageKey, newRevision: Bool = false) {
+        guard self.key != key || newRevision else { return }
+        self = CorrectionHistory()
+        self.key = key
+        page = key.digest
+    }
     private var backward: [CorrectionSnapshot] = []
     private var forward: [CorrectionSnapshot] = []
     var canUndo: Bool { !backward.isEmpty }
     var canRedo: Bool { !forward.isEmpty }
     mutating func select(_ digest: String) {
-        if page != digest { page = digest; backward = []; forward = [] }
+        if page != digest { key = nil; page = digest; backward = []; forward = [] }
     }
     mutating func record(_ previous: CorrectionSnapshot, page: String) {
         select(page); backward.append(previous); backward = Array(backward.suffix(12)); forward = []

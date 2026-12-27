@@ -36,6 +36,16 @@ struct BubbleCorrectionTests {
         let replaced = BubbleCorrection.replacing(restored, in: inserted, order: ["c1", "c2"])
         try check(replaced.dialogues.count == 2 && replaced.dialogues[1].translation == "谢谢" && replaced.skippedCount == 2,
                   "editing an existing bubble neither changes neighbours nor subtracts OCR skips")
+        let identified = BubbleCorrection.replacing(changed, in: page, order: ["c1", "c2"], wasSkipped: true)
+        try check(identified.skippedCount == 2 && identified.ocrSkippedCount == 1 && identified.untranslatedCount == 1,
+                  "recovering an OCR omission leaves the unrelated missing translation outstanding")
+        let again = BubbleCorrection.replacing(revised, in: identified, order: ["c1", "c2"], wasSkipped: true)
+        try check(again.skippedCount == 2 && again.ocrSkippedCount == 1 && again.untranslatedCount == 1,
+                  "editing a recovered OCR candidate twice does not double-count the repair")
+        let onlySkip = PageTranslation(summary: "", dialogues: [], notes: "", skippedCount: 1, ocrSkippedCount: 1)
+        let filled = BubbleCorrection.replacing(changed, in: onlySkip, order: ["c1"], wasSkipped: true)
+        try check(filled.pendingCount == 0 && filled.ocrSkippedCount == 0 && filled.translatedCount == 1,
+                  "local recovery works even when no text was initially recognized")
         let encoded = try JSONEncoder().encode(replaced)
         let decoded = try JSONDecoder().decode(PageTranslation.self, from: encoded)
         try check(decoded.dialogues[0].userRestoredOriginal == true && decoded.pendingCount == 2,
